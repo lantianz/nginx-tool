@@ -19,6 +19,10 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
 }
 
 pub(super) fn icon(hwnd: HWND, operation: u32) -> bool {
+    if cfg!(test) {
+        // The off-screen test window must never register a real shell icon.
+        return true;
+    }
     let mut item = data(hwnd);
     unsafe {
         if matches!(operation, NIM_ADD | NIM_MODIFY) {
@@ -50,19 +54,22 @@ fn feedback(id: u16, success: bool, startup: bool) -> &'static str {
         RESTART => "Nginx 已重启",
         RELOAD => "已发送重载信号",
         TEST => "配置校验通过",
-        LOGIN if startup => "已开启登录时启动",
-        LOGIN => "已关闭登录时启动",
+        LOGIN if startup => "已开启开机自启",
+        LOGIN => "已关闭开机自启",
         _ => "操作完成",
     }
 }
 
 pub(super) fn notify(app: &App, id: u16, success: bool) {
+    if cfg!(test) {
+        return;
+    }
     let mut item = data(app.hwnd);
     item.uFlags = NIF_INFO;
     item.dwInfoFlags =
         NIIF_RESPECT_QUIET_TIME | NIIF_NOSOUND | if success { NIIF_INFO } else { NIIF_ERROR };
     let title = wide("Nginx Tool");
-    let body = wide(feedback(id, success, app.settings.startup));
+    let body = wide(feedback(id, success, app.settings.window.startup));
     item.szInfoTitle[..title.len()].copy_from_slice(&title);
     item.szInfo[..body.len()].copy_from_slice(&body);
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &item) };
@@ -80,7 +87,7 @@ impl State {
         Self {
             configured: !app.settings.nginx_path.is_empty() && !app.settings.config_path.is_empty(),
             busy: app.busy || app.finishing_save,
-            startup: app.settings.startup,
+            startup: app.settings.window.startup,
             count: if app.polling && app.tray_menu.is_some() {
                 None
             } else {
@@ -133,7 +140,7 @@ impl State {
                 (CONFIG, "配置管理"),
                 (LOGS, "操作日志"),
                 (PREFS, "应用设置"),
-                (LOGIN, "登录时启动"),
+                (LOGIN, "开机自启"),
                 (0, ""),
                 (EXIT, "退出 Nginx Tool"),
             ] {
@@ -244,11 +251,7 @@ impl App {
             }
             _ => {}
         }
-        if id == LOGIN {
-            self.submit(Job::Startup(!self.settings.startup));
-        } else {
-            self.command(id, BN_CLICKED);
-        }
+        self.command(id, BN_CLICKED);
         if self.busy {
             self.tray_job = Some(id);
         } else if self.error {
@@ -270,44 +273,97 @@ pub(super) fn exercise(app: &mut App) -> Result<()> {
     assert!(app.page == Page::Settings);
     app.set(CONF, "unsaved.conf");
     app.tray_action(LOGIN);
-    assert!(matches!(jobs.try_recv(), Ok(Job::Startup(true))));
-    assert!(!app.settings.startup);
+    assert!(matches!(
+        jobs.try_recv(),
+        Ok(Job::Window(WindowPrefs { startup: true, .. }))
+    ));
+    assert!(!app.settings.window.startup);
     app.tray_action(RELOAD);
     assert!(jobs.try_recv().is_err());
-    events.send(Event::Startup(true))?;
-    events.send(Event::Done(Ok("已开启登录时启动".into())))?;
+    events.send(Event::Window(WindowPrefs {
+        startup: true,
+        ..Default::default()
+    }))?;
+    events.send(Event::Done(Ok("已开启开机自启".into())))?;
     app.receive();
-    assert!(app.settings.startup && app.draft.startup);
+    assert!(app.settings.window.startup && app.draft.window.startup);
     assert_eq!(app.get(CONF), "unsaved.conf");
     assert_ne!(app.settings.config_path, "unsaved.conf");
     assert!(!app.busy && app.tray_job.is_none());
     app.tray_action(LOGIN);
-    assert!(matches!(jobs.try_recv(), Ok(Job::Startup(false))));
+    assert!(matches!(
+        jobs.try_recv(),
+        Ok(Job::Window(WindowPrefs { startup: false, .. }))
+    ));
     events.send(Event::Done(Err("模拟写入失败".into())))?;
     app.receive();
-    assert!(app.error && app.settings.startup && app.draft.startup);
+    assert!(app.error && app.settings.window.startup && app.draft.window.startup);
+    for (id, success) in [(SILENT, true), (CLOSE_TRAY, false), (CLOSE_TRAY, true)] {
+        let saved = app.settings.window;
+        let mut requested = saved;
+        match id {
+            SILENT => requested.silent = !saved.silent,
+            _ => requested.close_to_tray = !saved.close_to_tray,
+        }
+        app.action(id, BN_CLICKED)?;
+        assert!(matches!(jobs.try_recv(), Ok(Job::Window(w)) if w == requested));
+        assert_eq!(app.window_prefs(), requested);
+        assert_eq!(app.settings.window, saved);
+        assert!(app.unsaved_settings());
+        if success {
+            events.send(Event::Window(requested))?;
+            events.send(Event::Done(Ok(String::new())))?;
+        } else {
+            events.send(Event::Done(Err("模拟写入失败".into())))?;
+        }
+        app.receive();
+        assert_eq!(app.error, !success);
+        assert_eq!(app.window_prefs(), if success { requested } else { saved });
+        assert_eq!(app.draft.window, app.settings.window);
+        assert!(app.window_pending.is_none() && !app.busy);
+        assert_eq!(app.get(CONF), "unsaved.conf");
+    }
     app.set(CONF, &app.settings.config_path);
+    assert!(!app.unsaved_settings());
     app.tray_action(HOME);
     assert!(app.page == Page::Home);
     app.tray_event(0, (1 << 16) | WM_CONTEXTMENU as isize);
     assert!(matches!(jobs.try_recv(), Ok(Job::Status)));
     assert!(app.polling && app.tray_menu.take().is_some());
     unsafe { KillTimer(app.hwnd, MENU_TIMER) };
-    events.send(Event::Status(Ok(0)))?;
+    events.send(Event::Status(Ok(0), None))?;
     app.receive();
+    assert!(app.memory.is_empty());
     app.tray_action(RELOAD);
     assert!(jobs.try_recv().is_err());
     app.tray_action(START);
     assert!(matches!(jobs.try_recv(), Ok(Job::Process(Action::Start))));
-    events.send(Event::Status(Ok(2)))?;
+    events.send(Event::Status(Ok(2), Some(16 << 20)))?;
     events.send(Event::Done(Ok("Nginx 已启动".into())))?;
     app.receive();
+    assert_eq!(app.memory, [16 << 20]);
+    unsafe { ValidateRect(app.hwnd, null()) };
+    for sample in 1..=HISTORY_LEN {
+        events.send(Event::Status(Ok(2), Some(sample << 20)))?;
+    }
+    app.receive();
+    assert_eq!(app.memory.len(), HISTORY_LEN);
+    assert_eq!(app.memory[0], 1 << 20);
+    let mut area = RECT::default();
+    assert_ne!(unsafe { GetUpdateRect(app.hwnd, &mut area, 0) }, 0);
+    assert!(area.left > 0 && area.bottom - area.top < 120);
+    app.sampled_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(15));
+    events.send(Event::Status(Ok(2), Some(18 << 20)))?;
+    app.receive();
+    assert_eq!(app.memory, [18 << 20]);
     app.tray_action(RELOAD);
     assert!(matches!(jobs.try_recv(), Ok(Job::Process(Action::Reload))));
     events.send(Event::Done(Ok("已发送重载信号".into())))?;
     app.receive();
     app.tray_action(TEST);
     assert!(matches!(jobs.try_recv(), Ok(Job::Process(Action::Test))));
+    events.send(Event::Done(Ok(String::new())))?;
+    app.receive();
     Ok(())
 }
 
@@ -355,8 +411,8 @@ mod tests {
     #[test]
     fn notifications_use_safe_summaries() {
         assert_eq!(feedback(RELOAD, true, false), "已发送重载信号");
-        assert_eq!(feedback(LOGIN, true, true), "已开启登录时启动");
-        assert_eq!(feedback(LOGIN, true, false), "已关闭登录时启动");
+        assert_eq!(feedback(LOGIN, true, true), "已开启开机自启");
+        assert_eq!(feedback(LOGIN, true, false), "已关闭开机自启");
         assert!(feedback(STOP, false, false).contains("查看详情"));
     }
 }

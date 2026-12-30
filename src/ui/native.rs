@@ -9,6 +9,7 @@ use windows_sys::Win32::{
 
 const CLASS: *const u16 = w!("Lantianz.NginxTool");
 pub(super) const SHOW_APP: u32 = WM_APP + 3;
+const EXIT_APP: u32 = WM_APP + 5;
 const REFILTER: usize = 2;
 thread_local! {
     static APP:RefCell<Option<App>>=const{RefCell::new(None)};
@@ -98,7 +99,7 @@ fn show_tray_menu(hwnd: HWND) {
         return;
     }
     if id == tray::EXIT {
-        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+        unsafe { PostMessageW(hwnd, EXIT_APP, 0, 0) };
         return;
     }
     if matches!(id, tray::RESTORE | HOME | CONFIG | LOGS | PREFS) {
@@ -114,6 +115,16 @@ fn show_tray_menu(hwnd: HWND) {
 }
 
 impl App {
+    pub(super) fn finish_launch(&mut self, failed: bool) {
+        if std::mem::take(&mut self.launching)
+            && (failed
+                || (!self.settings.window.silent
+                    && !std::env::args_os().any(|arg| arg == platform::TRAY_ARG)))
+        {
+            unsafe { PostMessageW(self.hwnd, SHOW_APP, 0, 0) };
+        }
+    }
+
     pub(super) fn control(&self, id: u16) -> HWND {
         unsafe { GetDlgItem(self.hwnd, id.into()) }
     }
@@ -210,7 +221,7 @@ impl App {
                 let b = ctrl.area;
                 if hwnd.is_null() {
                     let (class, style) = match ctrl.kind {
-                        Kind::Button(_) => (w!("BUTTON"), BS_OWNERDRAW as u32),
+                        Kind::Button(..) => (w!("BUTTON"), BS_OWNERDRAW as u32),
                         Kind::List => (
                             w!("LISTBOX"),
                             (LBS_NOTIFY
@@ -283,28 +294,26 @@ impl App {
                         self.set(PORT, "80");
                     }
                 }
-                if matches!(ctrl.kind, Kind::Button(_)) {
-                    let label = ctrl
-                        .text
-                        .split_once('|')
-                        .map(|(_, s)| s)
-                        .unwrap_or(&ctrl.text);
-                    let accessible = if !label.is_empty() {
-                        label
+                if let Kind::Button(tone, _) = ctrl.kind {
+                    let accessible = if let paint::Tone::Switch(on) = tone {
+                        format!("{}，{}", ctrl.text, if on { "已开启" } else { "已关闭" })
+                    } else if !ctrl.text.is_empty() {
+                        ctrl.text.clone()
                     } else {
                         match id {
                             HOME => "运行与端口",
                             CONFIG => "配置管理",
                             LOGS => "操作日志",
                             PREFS => "设置",
-                            TRAY => "收至托盘",
                             READ_LOGS | REFRESH => "刷新",
                             EXTERNAL => "打开配置文件",
+                            COLLAPSE if !self.collapsed => "收起导航",
                             _ => "展开导航",
                         }
+                        .into()
                     };
                     if self.get(id) != accessible {
-                        SetWindowTextW(hwnd, wide(accessible).as_ptr());
+                        SetWindowTextW(hwnd, wide(&accessible).as_ptr());
                     }
                 }
                 let font = paint::font(matches!(ctrl.kind, Kind::Code) || id == LOG_DETAIL);
@@ -384,6 +393,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return 0;
             }
             WM_DESTROY => {
+                paint::suspend(hwnd);
                 tray::icon(hwnd, NIM_DELETE);
                 PostQuitMessage(0);
                 return 0;
@@ -400,6 +410,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 show_tray_menu(hwnd);
                 return 0;
             }
+            WM_TIMER if wp == paint::FRAME_TIMER => {
+                paint::animate(hwnd);
+                return 0;
+            }
+            WM_SHOWWINDOW if wp == 0 => paint::suspend(hwnd),
+            WM_SIZE if wp == SIZE_MINIMIZED as usize => paint::suspend(hwnd),
+            WM_SETTINGCHANGE => paint::suspend(hwnd),
             _ => {}
         }
         if msg != 0 && RESTART.with(|id| *id == msg) {
@@ -455,7 +472,14 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         PostMessageW(hwnd, tray::MENU_READY, 0, 0);
                     }
                 }
-                WM_CLOSE => {
+                WM_CLOSE if app.window_prefs().close_to_tray => {
+                    if tray::icon(hwnd, NIM_MODIFY) || tray::icon(hwnd, NIM_ADD) {
+                        ShowWindow(hwnd, SW_HIDE);
+                    } else {
+                        app.note("系统托盘不可用，请关闭托盘设置后退出", true);
+                    }
+                }
+                WM_CLOSE | EXIT_APP => {
                     if app.busy || app.finishing_save {
                         app.note("正在处理任务，请完成后退出", true);
                     } else if app.can_leave() {
@@ -466,7 +490,8 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             true
         });
-        if handled {
+        // Nested message loops must not let DefWindowProc bypass the close policy.
+        if handled || msg == WM_CLOSE {
             0
         } else {
             DefWindowProcW(hwnd, msg, wp, lp)
@@ -598,10 +623,12 @@ pub(super) fn run() -> Result<()> {
         }
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, logo as isize);
         let mut app = App::new(hwnd)?;
+        app.launching = tray::icon(hwnd, NIM_ADD);
         app.submit(Job::Init);
+        let show_now = !app.launching || !app.busy;
         APP.with_borrow_mut(|slot| *slot = Some(app));
         SetTimer(hwnd, 1, 4000, None);
-        if !tray::icon(hwnd, NIM_ADD) || !std::env::args_os().any(|arg| arg == platform::TRAY_ARG) {
+        if show_now {
             show(hwnd);
         }
         let mut msg = MSG::default();
@@ -618,29 +645,15 @@ pub(super) fn run() -> Result<()> {
             }
             if msg.message == WM_MOUSEMOVE {
                 let id = GetDlgCtrlID(msg.hwnd) as u16;
-                paint::hover(
-                    if msg.hwnd == hwnd
-                        || matches!(
-                            id,
-                            PORT | PORTS
-                                | PORT_DETAIL
-                                | CODE
-                                | GROUP
-                                | FIND
-                                | SERVERS
-                                | QUERY
-                                | EXE
-                                | CONF
-                                | DAYS
-                                | LOG_DETAIL
-                                | LOG_LIST
-                        )
-                    {
-                        null_mut()
-                    } else {
-                        msg.hwnd
-                    },
-                );
+                let button = msg.hwnd != hwnd
+                    && paint::with_view(|v| {
+                        v.controls
+                            .iter()
+                            .any(|c| c.id == id && matches!(c.kind, Kind::Button(..)))
+                    });
+                paint::hover(hwnd, if button { msg.hwnd } else { null_mut() });
+            } else if msg.message == WM_MOUSELEAVE {
+                paint::leave(hwnd, msg.hwnd);
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -686,6 +699,13 @@ fn hidden_window_navigation() -> Result<()> {
         app.settings.nginx_path = r"C:\nginx\nginx.exe".into();
         app.settings.config_path = r"C:\nginx\conf\nginx.conf".into();
         app.status = Ok(2);
+        app.memory = [
+            16, 16, 19, 17, 18, 20, 20, 24, 19, 18, 18, 19, 18, 17, 21, 20, 19, 25, 24, 26, 25, 21,
+            19, 17, 18, 21, 21, 19, 22, 23,
+        ]
+        .into_iter()
+        .map(|m| m * 1024 * 1024)
+        .collect();
         app.render();
         app.port_rows();
         assert_eq!(app.get(PORT), "80");
@@ -703,6 +723,25 @@ fn hidden_window_navigation() -> Result<()> {
         paint::snapshot(&app, "ports");
         app.navigate(Page::Settings);
         assert_eq!(app.get(EXE), app.settings.nginx_path);
+        paint::snapshot(&app, "settings-light");
+        let resize = |app: &mut App, width, height| {
+            assert_ne!(
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    width,
+                    height,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+                ),
+                0
+            );
+            app.render();
+        };
+        resize(&mut app, 900, 620);
+        paint::snapshot(&app, "settings-compact");
+        resize(&mut app, 1100, 692);
         app.action(DARK, 0)?;
         paint::snapshot(&app, "settings");
         app.action(CUSTOM_DAYS, 0)?;
@@ -777,7 +816,47 @@ fn hidden_window_navigation() -> Result<()> {
             }
         }
         tray::exercise(&mut app)?;
-        DestroyWindow(hwnd);
+        // Silent launch posts no SHOW_APP, but a failure must leave a way into the app.
+        let posted_show =
+            || PeekMessageW(&mut MSG::default(), hwnd, SHOW_APP, SHOW_APP, PM_REMOVE) != 0;
+        app.launching = true;
+        app.finish_launch(false);
+        assert!(!posted_show());
+        app.launching = true;
+        app.finish_launch(true);
+        assert!(posted_show());
+        app.settings.window = WindowPrefs::default();
+        app.launching = true;
+        app.finish_launch(false);
+        assert!(posted_show());
+
+        // Drive the real window procedure, with only shell registration stubbed out.
+        app.navigate(Page::Settings);
+        app.set(CONF, "unsaved.conf");
+        APP.with_borrow_mut(|slot| *slot = Some(app));
+        SendMessageW(hwnd, WM_CLOSE, 0, 0);
+        assert_ne!(IsWindow(hwnd), 0);
+        assert_eq!(IsWindowVisible(hwnd), 0);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        APP.with_borrow_mut(|slot| {
+            let app = slot.as_mut().unwrap();
+            assert_eq!(app.get(CONF), "unsaved.conf");
+            app.set(CONF, &app.settings.config_path);
+            app.settings.window.close_to_tray = false;
+            app.busy = true;
+        });
+        SendMessageW(hwnd, WM_CLOSE, 0, 0);
+        assert_ne!(IsWindowVisible(hwnd), 0);
+        APP.with_borrow_mut(|slot| {
+            let app = slot.as_mut().unwrap();
+            app.settings.window.close_to_tray = true;
+            app.busy = false;
+        });
+        SendMessageW(hwnd, WM_CLOSE, 0, 0);
+        assert_eq!(IsWindowVisible(hwnd), 0);
+        SendMessageW(hwnd, EXIT_APP, 0, 0);
+        assert_eq!(IsWindow(hwnd), 0);
+        APP.with_borrow_mut(|slot| *slot = None);
         UnregisterClassW(class.lpszClassName, instance);
     }
     Ok(())

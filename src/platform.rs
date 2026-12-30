@@ -131,12 +131,16 @@ pub fn startup_value() -> io::Result<Option<String>> {
     }
 }
 
-pub fn startup_command() -> Result<String> {
-    startup_command_for(&std::env::current_exe()?)
+pub fn startup_command(silent: bool) -> Result<String> {
+    startup_command_for(&std::env::current_exe()?, silent)
 }
 
-fn startup_command_for(exe: &std::path::Path) -> Result<String> {
-    let cmd = format!("\"{}\" {TRAY_ARG}", exe.display());
+fn startup_command_for(exe: &std::path::Path, silent: bool) -> Result<String> {
+    let mut cmd = format!("\"{}\"", exe.display());
+    if silent {
+        cmd.push(' ');
+        cmd.push_str(TRAY_ARG);
+    }
     ensure!(
         cmd.encode_utf16().count() < 260,
         "启动路径过长，请缩短程序路径"
@@ -146,14 +150,18 @@ fn startup_command_for(exe: &std::path::Path) -> Result<String> {
 
 #[cfg(test)]
 #[test]
-fn startup_quotes_the_tool_and_only_requests_the_tray() {
+fn startup_quotes_the_tool_and_respects_silent_mode() {
     use std::path::Path;
     let exe = Path::new(r"C:\工具 目录\nginx-tool.exe");
     assert_eq!(
-        startup_command_for(exe).unwrap(),
+        startup_command_for(exe, true).unwrap(),
         r#""C:\工具 目录\nginx-tool.exe" --tray"#
     );
-    assert!(startup_command_for(Path::new(&"界".repeat(260))).is_err());
+    assert_eq!(
+        startup_command_for(exe, false).unwrap(),
+        r#""C:\工具 目录\nginx-tool.exe""#
+    );
+    assert!(startup_command_for(Path::new(&"界".repeat(260)), true).is_err());
 }
 
 pub fn set_startup(value: Option<&str>) -> io::Result<()> {

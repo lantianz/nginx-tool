@@ -11,7 +11,7 @@ use crate::{
     nginx::Action,
     platform::{self, wide},
     ports::Owner,
-    storage::Settings,
+    storage::{Settings, WindowPrefs},
     worker::{self, Event, Job, Worker},
 };
 use anyhow::{Context, Result, ensure};
@@ -37,7 +37,7 @@ pub fn startup_error(text: &str) {
     native::message(null_mut(), text, false);
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Page {
     Home,
     Config,
@@ -45,6 +45,8 @@ enum Page {
     Settings,
     Editor,
 }
+
+const HISTORY_LEN: usize = 30;
 
 struct App {
     hwnd: HWND,
@@ -58,6 +60,8 @@ struct App {
     pending: bool,
     tray_menu: Option<POINT>,
     tray_job: Option<u16>,
+    window_pending: Option<WindowPrefs>,
+    launching: bool,
     admin: bool,
     system_dark: bool,
     dark: Option<bool>,
@@ -65,6 +69,8 @@ struct App {
     progress: String,
     error: bool,
     status: Result<usize, String>,
+    memory: Vec<usize>,
+    sampled_at: Option<std::time::Instant>,
     settings: Settings,
     draft: Settings,
     port: u16,
@@ -98,6 +104,8 @@ impl App {
             pending: false,
             tray_menu: None,
             tray_job: None,
+            window_pending: None,
+            launching: false,
             admin: unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 },
             system_dark: platform::dark_mode(),
             dark: None,
@@ -105,6 +113,8 @@ impl App {
             progress: String::new(),
             error: false,
             status: Err("等待读取".into()),
+            memory: Vec::new(),
+            sampled_at: None,
             settings: Settings::default(),
             draft: Settings::default(),
             port: 0,
@@ -132,22 +142,29 @@ impl App {
     fn confirm(&self, text: &str) -> bool {
         native::message(self.hwnd, text, true)
     }
+    fn window_prefs(&self) -> WindowPrefs {
+        self.window_pending.unwrap_or(self.settings.window)
+    }
+    fn unsaved_settings(&self) -> bool {
+        if self.page != Page::Settings
+            || (self.busy && self.tray_job.is_none() && self.window_pending.is_none())
+        {
+            return false;
+        }
+        let days = if self.visible.contains(&DAYS) {
+            self.get(DAYS).parse::<u32>().ok()
+        } else {
+            Some(self.draft.log_retention_days)
+        };
+        self.get(EXE) != self.settings.nginx_path
+            || self.get(CONF) != self.settings.config_path
+            || self.draft.theme != self.settings.theme
+            || self.draft.auto_reload_after_save != self.settings.auto_reload_after_save
+            || days != Some(self.settings.log_retention_days)
+    }
     fn can_leave(&self) -> bool {
-        if self.page == Page::Settings && (!self.busy || self.tray_job.is_some()) {
-            let days = if self.visible.contains(&DAYS) {
-                self.get(DAYS).parse::<u32>().ok()
-            } else {
-                Some(self.draft.log_retention_days)
-            };
-            if self.get(EXE) != self.settings.nginx_path
-                || self.get(CONF) != self.settings.config_path
-                || self.draft.theme != self.settings.theme
-                || self.draft.startup != self.settings.startup
-                || self.draft.auto_reload_after_save != self.settings.auto_reload_after_save
-                || days != Some(self.settings.log_retention_days)
-            {
-                return self.confirm("放弃未保存的设置？");
-            }
+        if self.unsaved_settings() {
+            return self.confirm("放弃未保存的设置？");
         }
         if self.page == Page::Editor && !self.readonly {
             if self.busy {
@@ -177,7 +194,8 @@ impl App {
             Job::Logs => "正在读取日志…",
             Job::Inspect(_) | Job::Detail(_) => "正在查询进程信息…",
             Job::Init => "正在加载偏好设置…",
-            Job::Settings(_) | Job::Startup(_) => "正在保存设置…",
+            Job::Settings(_) => "正在保存设置…",
+            Job::Window(_) => "",
             _ => "正在处理…",
         };
         if self.worker.tx.try_send(job).is_err() {
@@ -202,6 +220,9 @@ impl App {
         while let Ok(event) = self.worker.rx.try_recv() {
             match event {
                 Event::Settings(next) => {
+                    if next.nginx_path != self.settings.nginx_path {
+                        self.memory.clear();
+                    }
                     if next.config_path != self.settings.config_path {
                         self.doc = None;
                         self.matches.clear();
@@ -209,6 +230,10 @@ impl App {
                     }
                     self.settings = next;
                     self.draft = self.settings.clone();
+                    if self.launching {
+                        self.render();
+                        self.finish_launch(false);
+                    }
                     if self.page == Page::Settings {
                         self.fill_settings();
                     }
@@ -216,16 +241,38 @@ impl App {
                         self.notice.clear();
                     }
                 }
-                Event::Startup(enabled) => {
-                    // A tray toggle must not save or discard other edits in Settings.
-                    self.settings.startup = enabled;
-                    self.draft.startup = enabled;
+                Event::Window(window) => {
+                    // Updating these switches must leave unrelated settings drafts intact.
+                    self.settings.window = window;
+                    self.draft.window = window;
                 }
-                Event::Status(status) => {
+                Event::Status(status, memory) => {
                     self.polling = false;
+                    let stale = self.sampled_at.is_some_and(|t| t.elapsed().as_secs() > 12);
+                    let changed = match memory {
+                        None => !self.memory.is_empty(),
+                        Some(bytes) => {
+                            stale
+                                || self.memory.len() < HISTORY_LEN
+                                || self.memory.iter().any(|&m| m != bytes)
+                        }
+                    };
+                    if memory.is_none() || stale {
+                        self.memory.clear();
+                    }
+                    if let Some(bytes) = memory {
+                        self.sampled_at = Some(std::time::Instant::now());
+                        if self.memory.len() == HISTORY_LEN {
+                            self.memory.remove(0);
+                        }
+                        self.memory.push(bytes);
+                    }
                     if self.status != status {
                         self.status = status;
                         self.render();
+                    } else if self.page == Page::Home && changed {
+                        // Sampling must not resize or repaint the port list and editor.
+                        paint::refresh_memory(self);
                     }
                 }
                 Event::Ports(port, owners) => {
@@ -282,8 +329,10 @@ impl App {
                     }
                 }
                 Event::Done(result) => {
+                    self.finish_launch(result.is_err());
                     let post_save = std::mem::take(&mut self.finishing_save);
                     if !post_save {
+                        self.window_pending = None;
                         if let Some(id) = self.tray_job.take() {
                             tray::notify(self, id, result.is_ok());
                         }
@@ -620,14 +669,6 @@ impl App {
                 self.collapsed = !self.collapsed;
                 self.render();
             }
-            TRAY => unsafe {
-                use windows_sys::Win32::UI::Shell::{NIM_ADD, NIM_MODIFY};
-                ensure!(
-                    tray::icon(self.hwnd, NIM_MODIFY) || tray::icon(self.hwnd, NIM_ADD),
-                    "系统托盘不可用"
-                );
-                ShowWindow(self.hwnd, SW_HIDE);
-            },
             HINT => {
                 let status = self.status.as_ref().err().map(String::as_str).unwrap_or("");
                 native::message(
@@ -745,12 +786,25 @@ impl App {
             }
             EXTERNAL => self.submit(Job::OpenConfig(self.get(CONF))),
             ABOUT => self.submit(Job::About),
-            LIGHT | DARK | AUTO | AUTOLOAD | LOGIN => {
+            LOGIN | SILENT | CLOSE_TRAY => {
+                let mut prefs = self.settings.window;
+                match id {
+                    LOGIN => prefs.startup = !prefs.startup,
+                    SILENT => prefs.silent = !prefs.silent,
+                    _ => prefs.close_to_tray = !prefs.close_to_tray,
+                }
+                self.window_pending = Some(prefs);
+                self.submit(Job::Window(prefs));
+                if !self.busy {
+                    self.window_pending = None;
+                    self.render();
+                }
+            }
+            LIGHT | DARK | AUTO | AUTOLOAD => {
                 match id {
                     AUTOLOAD => {
                         self.draft.auto_reload_after_save = !self.draft.auto_reload_after_save
                     }
-                    LOGIN => self.draft.startup = !self.draft.startup,
                     _ => {
                         self.draft.theme = match id {
                             LIGHT => "light",

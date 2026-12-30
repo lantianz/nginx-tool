@@ -1,4 +1,5 @@
 use super::*;
+use cpui::IconName as Icon;
 use paint::{Face::*, Kind, Tone::*, View};
 
 pub(super) mod id {
@@ -7,7 +8,7 @@ pub(super) mod id {
     pub const LOGS: u16 = 102;
     pub const PREFS: u16 = 103;
     pub const COLLAPSE: u16 = 104;
-    pub const TRAY: u16 = 105;
+    pub const SILENT: u16 = 105;
     pub const HINT: u16 = 106;
     pub const REFRESH: u16 = 107;
     pub const START: u16 = 108;
@@ -71,6 +72,7 @@ pub(super) mod id {
     pub const AUTO_SWITCH: u16 = 166;
     pub const LOG_ALL: u16 = 167;
     pub const CUSTOM_DAYS: u16 = 168;
+    pub const CLOSE_TRAY: u16 = 169;
 }
 
 use id::*;
@@ -120,9 +122,10 @@ impl App {
             dpi,
             theme == "dark" || (theme == "auto" && self.system_dark),
         );
+        v.page = self.page;
         let c = v.colors;
         let slim = self.collapsed || width < 990;
-        let side = if slim { 68 } else { 202 };
+        let side = if slim { 68 } else { 196 };
         let gap = if width < 1030 { 26 } else { 36 };
         let x = side + gap;
         let w = width - x - gap;
@@ -135,14 +138,19 @@ impl App {
             v.label([58, 20, 113, 40], "Nginx Tool", Brand, c.ink);
         }
         if width >= 990 {
-            v.button(
+            v.icon_button(
                 COLLAPSE,
                 if slim {
                     [12, 66, 44, 32]
                 } else {
-                    [157, 24, 32, 32]
+                    [152, 24, 32, 32]
                 },
-                if slim { "\u{e76c}|" } else { "\u{e76b}|" },
+                if slim {
+                    Icon::SidebarCollapsed
+                } else {
+                    Icon::Sidebar
+                },
+                "",
                 Nav,
             );
         }
@@ -153,28 +161,19 @@ impl App {
         };
         let top = if slim { 114 } else { 92 };
         for (id, page, icon, label, yy) in [
-            (HOME, Page::Home, "\u{e9d9}", "运行与端口", top),
-            (CONFIG, Page::Config, "\u{e943}", "配置管理", top + 48),
-            (LOGS, Page::Logs, "\u{e81c}", "操作日志", top + 96),
-            (PREFS, Page::Settings, "\u{e713}", "应用设置", h - 68),
+            (HOME, Page::Home, Icon::Server, "运行与端口", top),
+            (CONFIG, Page::Config, Icon::FileCode, "配置管理", top + 48),
+            (LOGS, Page::Logs, Icon::History, "操作日志", top + 96),
+            (PREFS, Page::Settings, Icon::Settings, "应用设置", h - 68),
         ] {
-            v.button(
+            v.icon_button(
                 id,
                 [12, yy, side - 24, 40],
-                format!("{}|{}", icon, if slim { "" } else { label }),
+                icon,
+                if slim { "" } else { label },
                 if active == page { NavOn } else { Nav },
             );
         }
-        v.button(
-            TRAY,
-            [12, h - 114, side - 24, 40],
-            if slim {
-                "\u{e896}|"
-            } else {
-                "\u{e896}|收至托盘"
-            },
-            Nav,
-        );
         let title = match self.page {
             Page::Home => "运行与端口",
             Page::Logs => "操作日志",
@@ -210,6 +209,19 @@ impl App {
             );
             left += 135;
         }
+        if self.page == Page::Home {
+            v.label(
+                [side + 18, h - 40, 90, 40],
+                if self.admin {
+                    "管理员"
+                } else {
+                    "普通用户"
+                },
+                Small,
+                c.soft,
+            );
+            left += 92;
+        }
         let notice = if self.busy {
             &self.progress
         } else {
@@ -241,7 +253,13 @@ impl App {
             Page::Logs => self.history_page(&mut v, x, w, y),
             Page::Settings => self.preferences(&mut v, x, w, y),
             Page::Editor => {
-                v.button(BACK, [x + w - 94, 24, 94, 36], "\u{e72b}|返回", Flat);
+                v.icon_button(
+                    BACK,
+                    [x + w - 94, 24, 94, 36],
+                    Icon::ArrowLeft,
+                    "返回",
+                    Flat,
+                );
                 v.label([x, 87, 54, 36], "分类", Body, c.soft);
                 v.input(GROUP, [x + 47, 87, 180, 36], Kind::Field);
                 v.label([x + 252, 87, 78, 36], "Location", Body, c.soft);
@@ -254,11 +272,12 @@ impl App {
                 );
                 v.line_numbers(self.hwnd);
                 if !self.readonly {
-                    v.button(FORMAT, [x, y - 40, 108, 36], "\u{e943}|格式化", Normal);
-                    v.button(
+                    v.icon_button(FORMAT, [x, y - 40, 108, 36], Icon::Format, "格式化", Normal);
+                    v.icon_button(
                         SAVE,
                         [x + w - 145, y - 40, 145, 36],
-                        "\u{e74e}|校验并保存",
+                        Icon::Save,
+                        "校验并保存",
                         Primary,
                     );
                 }
@@ -270,68 +289,58 @@ impl App {
     fn home(&self, v: &mut View, x: i32, w: i32, y: i32, state: &str, live: bool) {
         let c = v.colors;
         let end = x + w;
-        v.button(
+        v.icon_button(
             CONFIGURE,
             [end - 168, 25, 112, 36],
-            "\u{e838}|路径设置",
+            Icon::Settings,
+            "路径设置",
             Normal,
         );
-        v.button(REFRESH, [end - 44, 25, 44, 36], "\u{e72c}|", Normal);
+        v.icon_button(REFRESH, [end - 44, 25, 44, 36], Icon::Refresh, "", Normal);
         v.card([x, 88, w, 157]);
         let sx = x + 24;
-        v.panel([sx, 112, 46, 46], c.tint, c.tint, 22);
-        for top in [124, 136] {
-            v.panel([sx + 11, top, 24, 9], c.tint, c.ink, 5);
-            v.panel([sx + 15, top + 3, 3, 3], c.ink, c.ink, 3);
-        }
+        v.panel([sx, 113, 44, 44], c.tint, c.tint, 22);
+        v.icon([sx, 113, 44, 44], Icon::Server, c.ink);
         let row = if self.settings.nginx_path.is_empty() {
             120
         } else {
             108
         };
-        v.label([sx + 61, row, 75, 28], "Nginx", Brand, c.ink);
-        v.dot(sx + 128, row + 12, live);
-        v.label([sx + 142, row, 90, 30], state, Body, c.soft);
+        v.label([sx + 58, row, 70, 28], "Nginx", Brand, c.ink);
+        v.dot(sx + 122, row + 11, live);
+        v.label([sx + 136, row, 90, 28], state, Body, c.soft);
         v.label(
-            [sx + 61, 137, w - 381, 25],
+            [sx + 58, 137, w - 432, 24],
             &self.settings.nginx_path,
             Body,
             c.soft,
         );
-        v.label([end - 260, 107, 100, 25], "进程数", Small, c.soft);
+
+        v.label([end - 325, 106, 64, 24], "进程数", Small, c.soft);
         v.label(
-            [end - 260, 130, 100, 32],
+            [end - 325, 130, 66, 32],
             self.status
                 .as_ref()
                 .map_or_else(|_| "—".into(), |n| n.to_string()),
             Number,
             c.ink,
         );
-        v.panel([end - 159, 116, 1, 38], c.edge, c.edge, 0);
-        v.label([end - 124, 107, 104, 25], "运行权限", Small, c.soft);
-        v.label(
-            [end - 124, 132, 104, 30],
-            if self.admin {
-                "管理员"
-            } else {
-                "普通用户"
-            },
-            Strong,
-            c.ink,
-        );
+        v.panel([end - 262, 115, 1, 40], c.edge, c.edge, 0);
+        v.chart([end - 237, 106, 213, 56], &self.memory);
         let actions = [
-            (START, "\u{e768}|启动"),
-            (STOP, "\u{e71a}|停止"),
-            (RESTART, "\u{e777}|重启"),
-            (RELOAD, "\u{e72c}|重载配置"),
-            (TEST, "\u{e73e}|校验配置"),
+            (START, Icon::Play, "启动"),
+            (STOP, Icon::Stop, "停止"),
+            (RESTART, Icon::RotateCcw, "重启"),
+            (RELOAD, Icon::Refresh, "重载配置"),
+            (TEST, Icon::ShieldCheck, "校验配置"),
         ];
-        for (i, (id, text)) in actions.into_iter().enumerate() {
+        for (i, (id, icon, text)) in actions.into_iter().enumerate() {
             let a = (w - 38) * i as i32 / 5;
             let b = (w - 38) * (i as i32 + 1) / 5;
-            v.button(
+            v.icon_button(
                 id,
                 [sx + a, 182, b - a - 10, 39],
+                icon,
                 text,
                 if (id == START && !live) || (id == RELOAD && live) {
                     Primary
@@ -349,10 +358,11 @@ impl App {
         }
         let field_w = (w * 42 / 100).max(285);
         v.input(PORT, [x, 326, field_w - 119, 40], Kind::Field);
-        v.button(
+        v.icon_button(
             INSPECT,
             [x + field_w - 109, 326, 109, 40],
-            "\u{e721}|查询",
+            Icon::Search,
+            "查询",
             Primary,
         );
         if results {
@@ -376,13 +386,14 @@ impl App {
     fn config_page(&self, v: &mut View, x: i32, w: i32, y: i32) {
         let c = v.colors;
         let end = x + w;
-        v.button(
+        v.icon_button(
             NEW,
             [end - 142, 24, 142, 38],
-            "\u{e710}|新增 Server",
+            Icon::Plus,
+            "新增 Server",
             Primary,
         );
-        v.label([end - 333, 24, 125, 38], "保存后重载", Body, c.soft);
+        v.label([end - 333, 24, 100, 38], "保存后重载", Body, c.soft);
         v.button(
             AUTO_SWITCH,
             [end - 237, 24, 52, 38],
@@ -425,13 +436,13 @@ impl App {
             format!("匹配 {} / {}", self.matches.len(), total)
         };
         v.label([x, 144, w - 452, 34], summary, Small, c.soft);
-        for (id, dx, bw, text) in [
-            (LOAD, 452, 102, "\u{e72c}|重新读取"),
-            (OPEN, 346, 102, "\u{e838}|打开文件"),
-            (ALL_FORMAT, 240, 126, "\u{e943}|格式化全文"),
-            (RELOAD, 110, 110, "\u{e895}|重载配置"),
+        for (id, dx, bw, icon, text) in [
+            (LOAD, 452, 102, Icon::Refresh, "重新读取"),
+            (OPEN, 346, 102, Icon::FolderOpen, "打开文件"),
+            (ALL_FORMAT, 240, 126, Icon::Format, "格式化全文"),
+            (RELOAD, 110, 110, Icon::Sync, "重载配置"),
         ] {
-            v.button(id, [end - dx, 144, bw, 34], text, Flat);
+            v.icon_button(id, [end - dx, 144, bw, 34], icon, text, Flat);
         }
         v.panel([x, 192, w, 37], c.faint, c.faint, 12);
         for (pct, label) in [
@@ -447,7 +458,7 @@ impl App {
         v.input(SERVERS, [x, 234, w, y - 300], Kind::List);
         if !self.matches.is_empty() {
             v.divider(x, y - 57, w);
-            v.button(EDIT, [x, y - 39, 96, 36], "\u{e70f}|编辑", Primary);
+            v.icon_button(EDIT, [x, y - 39, 96, 36], Icon::Edit, "编辑", Primary);
             v.button(SHOW, [x + 106, y - 39, 98, 36], "查看详情", Normal);
             v.button(
                 TOGGLE,
@@ -459,14 +470,26 @@ impl App {
                 },
                 Normal,
             );
-            v.button(DELETE, [end - 88, y - 39, 88, 36], "\u{e74d}|删除", Danger);
+            v.icon_button(
+                DELETE,
+                [end - 88, y - 39, 88, 36],
+                Icon::Trash,
+                "删除",
+                Danger,
+            );
         }
     }
 
     fn history_page(&self, v: &mut View, x: i32, w: i32, y: i32) {
         let c = v.colors;
         let end = x + w;
-        v.button(READ_LOGS, [end - 145, 24, 44, 36], "\u{e72c}|", Normal);
+        v.icon_button(
+            READ_LOGS,
+            [end - 145, 24, 44, 36],
+            Icon::Refresh,
+            "",
+            Normal,
+        );
         v.button(CLEAR, [end - 96, 24, 96, 36], "清空日志", Danger);
         v.segments(
             x,
@@ -541,21 +564,25 @@ impl App {
         let c = v.colors;
         let end = x + w;
         v.button(APPLY, [end - 116, 24, 116, 38], "保存设置", Primary);
-        let step = ((y - 114) / 6).clamp(63, 84);
-        let rows = |index: i32| 90 + step * index;
+        let step = ((y - 121) / 8).clamp(49, 70);
+        let rows = |index: i32| 78 + step * index + if index > 3 { 10 } else { 0 };
         let left = x + 166;
         for (i, label, icon) in [
-            (0, "Nginx 程序", "\u{e756}"),
-            (1, "配置文件", "\u{e8a5}"),
-            (2, "界面主题", "\u{e790}"),
-            (3, "日志保留", "\u{e81c}"),
-            (4, "保存后重载", "\u{e72c}"),
-            (5, "登录时启动", "\u{e7e8}"),
+            (0, "Nginx 程序", Icon::Server),
+            (1, "配置文件", Icon::FileConfig),
+            (2, "界面主题", Icon::Palette),
+            (3, "日志保留", Icon::History),
+            (4, "保存后重载", Icon::Refresh),
+            (5, "开机自启", Icon::Power),
+            (6, "静默启动", Icon::BellOff),
+            (7, "关闭时最小化到托盘", Icon::PanelBottomCollapsed),
         ] {
             let top = rows(i);
-            v.label([x + 1, top, 26, 36], icon, Symbol, c.soft);
-            v.label([x + 33, top, 130, 36], label, Strong, c.ink);
-            v.divider(x, top + (step + 36) / 2, w);
+            v.icon([x, top, 22, 36], icon, c.soft);
+            v.label([x + 34, top, 145, 36], label, Body, c.ink);
+            if i != 3 && i != 7 {
+                v.divider(x, top + (step + 36) / 2, w);
+            }
         }
         for (i, id, browse) in [(0, EXE, CHOOSE_EXE), (1, CONF, CHOOSE_CONF)] {
             let top = rows(i);
@@ -563,7 +590,13 @@ impl App {
             v.input(id, [left, top, w - 262 - extra, 36], Kind::Field);
             v.button(browse, [end - 86 - extra, top, 86, 36], "浏览", Normal);
             if i == 1 {
-                v.button(EXTERNAL, [end - 44, top, 44, 36], "\u{e8a7}|", Normal);
+                v.icon_button(
+                    EXTERNAL,
+                    [end - 44, top, 44, 36],
+                    Icon::ExternalLink,
+                    "",
+                    Normal,
+                );
             }
         }
         let theme = match self.draft.theme.as_str() {
@@ -596,22 +629,30 @@ impl App {
         }
         v.button(
             AUTOLOAD,
-            [end - 51, rows(4), 52, 36],
+            [end - 52, rows(4), 52, 36],
             "保存后重载",
             Switch(self.draft.auto_reload_after_save),
         );
-        v.button(
-            LOGIN,
-            [end - 51, rows(5), 52, 36],
-            "登录时启动到托盘",
-            Switch(self.draft.startup),
-        );
+        let prefs = self.window_prefs();
+        for (row, id, label, on) in [
+            (5, LOGIN, "开机自启", prefs.startup),
+            (6, SILENT, "静默启动", prefs.silent),
+            (7, CLOSE_TRAY, "关闭时最小化到托盘", prefs.close_to_tray),
+        ] {
+            v.button(id, [end - 52, rows(row), 52, 36], label, Switch(on));
+        }
         v.label(
             [x, y - 28, 250, 30],
             concat!("Nginx Tool    v", env!("CARGO_PKG_VERSION")),
             Small,
             c.soft,
         );
-        v.button(ABOUT, [end - 95, y - 32, 95, 36], "\u{e8a7}|GitHub", Flat);
+        v.icon_button(
+            ABOUT,
+            [end - 95, y - 32, 95, 36],
+            Icon::ExternalLink,
+            "GitHub",
+            Flat,
+        );
     }
 }

@@ -13,7 +13,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::INVALID_HANDLE_VALUE,
-    System::{Diagnostics::ToolHelp::*, Threading::CREATE_NO_WINDOW},
+    System::{Diagnostics::ToolHelp::*, ProcessStatus::*, Threading::CREATE_NO_WINDOW},
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -26,6 +26,29 @@ pub enum Action {
 }
 
 pub fn count(settings: &Settings) -> Result<usize> {
+    Ok(inspect(settings, false)?.0)
+}
+
+fn working_set(handle: &Handle) -> Option<usize> {
+    let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    let mut stats = PROCESS_MEMORY_COUNTERS {
+        cb: size,
+        ..Default::default()
+    };
+    (unsafe { K32GetProcessMemoryInfo(handle.0, &mut stats, size) } != 0)
+        .then_some(stats.WorkingSetSize)
+}
+
+#[cfg(test)]
+#[test]
+fn chart_can_sample_the_test_process_with_query_access() -> Result<()> {
+    let handle = platform::process(std::process::id(), 0)?;
+    assert!(working_set(&handle).is_some_and(|bytes| bytes > 0));
+    Ok(())
+}
+
+// Reuse the handle opened for path matching. A partial sample would understate memory.
+pub fn inspect(settings: &Settings, sample: bool) -> Result<(usize, Option<usize>)> {
     let target = settings.exe()?.to_string_lossy().to_lowercase();
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
@@ -38,6 +61,7 @@ pub fn count(settings: &Settings) -> Result<usize> {
     };
     let mut live = unsafe { Process32FirstW(snapshot.0, &mut item) };
     let mut found = 0;
+    let mut memory = sample.then_some(0usize);
     let mut denied = false;
     while live != 0 {
         let n = item
@@ -46,8 +70,13 @@ pub fn count(settings: &Settings) -> Result<usize> {
             .position(|c| *c == 0)
             .unwrap_or(item.szExeFile.len());
         if String::from_utf16_lossy(&item.szExeFile[..n]).eq_ignore_ascii_case("nginx.exe") {
-            match platform::process(item.th32ProcessID, 0).and_then(|p| platform::image(&p)) {
-                Ok(path) if path.to_string_lossy().to_lowercase() == target => found += 1,
+            match platform::process(item.th32ProcessID, 0)
+                .and_then(|p| Ok((platform::image(&p)?, p)))
+            {
+                Ok((path, handle)) if path.to_string_lossy().to_lowercase() == target => {
+                    found += 1;
+                    memory = memory.and_then(|total| total.checked_add(working_set(&handle)?));
+                }
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => denied = true,
                 _ => {}
             }
@@ -55,7 +84,7 @@ pub fn count(settings: &Settings) -> Result<usize> {
         live = unsafe { Process32NextW(snapshot.0, &mut item) };
     }
     ensure!(found != 0 || !denied, "无法核实 Nginx 路径，请检查进程权限");
-    Ok(found)
+    Ok((found, memory.filter(|_| found > 0 && !denied)))
 }
 
 // Drain both pipes while the command runs, bound captured output and the wait.

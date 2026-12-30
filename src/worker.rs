@@ -3,7 +3,7 @@ use crate::{
     history::{self, Change, Entry},
     nginx::{self, Action},
     ports::{self, Owner},
-    storage::{self, Settings},
+    storage::{self, Settings, WindowPrefs},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -19,7 +19,7 @@ pub const READY: u32 = WM_APP + 1;
 pub enum Job {
     Init,
     Settings(Settings),
-    Startup(bool),
+    Window(WindowPrefs),
     Status,
     Process(Action),
     Inspect(u16),
@@ -37,8 +37,8 @@ pub enum Job {
 
 pub enum Event {
     Settings(Settings),
-    Startup(bool),
-    Status(Result<usize, String>),
+    Window(WindowPrefs),
+    Status(Result<usize, String>, Option<usize>),
     Ports(u16, Vec<Owner>),
     Detail(String),
     Document(Arc<Document>, bool),
@@ -114,19 +114,13 @@ pub fn start(window: isize) -> Result<Worker> {
                             send(Event::Settings(settings.clone()));
                             Ok("设置已保存".into())
                         }
-                        Job::Startup(enabled) => {
-                            let command =
-                                enabled.then(crate::platform::startup_command).transpose()?;
-                            crate::platform::set_startup(command.as_deref())
-                                .context("更新登录启动项失败")?;
-                            settings.startup = enabled;
-                            send(Event::Startup(enabled));
-                            Ok(if enabled {
-                                "已开启登录时启动"
-                            } else {
-                                "已关闭登录时启动"
-                            }
-                            .into())
+                        Job::Window(window) => {
+                            let mut next = settings.clone();
+                            next.window = window;
+                            next.save()?;
+                            settings = next;
+                            send(Event::Window(window));
+                            Ok("启动与窗口设置已更新".into())
                         }
                         Job::Status => {
                             send(status(&settings));
@@ -295,5 +289,8 @@ pub fn start(window: isize) -> Result<Worker> {
 }
 
 fn status(settings: &Settings) -> Event {
-    Event::Status(nginx::count(settings).map_err(|e| e.to_string()))
+    match nginx::inspect(settings, true) {
+        Ok((count, memory)) => Event::Status(Ok(count), memory),
+        Err(e) => Event::Status(Err(e.to_string()), None),
+    }
 }

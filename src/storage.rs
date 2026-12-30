@@ -9,6 +9,36 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WindowPrefs {
+    // Only the current user's Run key can enable login startup.
+    #[serde(skip)]
+    pub startup: bool,
+    pub silent: bool,
+    pub close_to_tray: bool,
+}
+
+impl Default for WindowPrefs {
+    fn default() -> Self {
+        Self {
+            startup: false,
+            silent: false,
+            close_to_tray: true,
+        }
+    }
+}
+
+impl WindowPrefs {
+    fn sync_login(&mut self, command: Option<&str>) {
+        self.startup = command.is_some();
+        // The first release only stored the silent preference in the Run command.
+        if command.is_some_and(|s| s.trim_end().ends_with(" --tray")) {
+            self.silent = true;
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -17,8 +47,7 @@ pub struct Settings {
     pub theme: String,
     pub log_retention_days: u32,
     pub auto_reload_after_save: bool,
-    #[serde(skip)]
-    pub startup: bool,
+    pub window: WindowPrefs,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -28,7 +57,7 @@ impl Default for Settings {
             theme: "auto".into(),
             log_retention_days: 30,
             auto_reload_after_save: true,
-            startup: false,
+            window: WindowPrefs::default(),
         }
     }
 }
@@ -66,7 +95,9 @@ impl Settings {
             _ => read_json(&path)?,
         };
         settings.log_retention_days = settings.log_retention_days.clamp(1, 365);
-        settings.startup = platform::startup_value()?.is_some();
+        settings
+            .window
+            .sync_login(platform::startup_value()?.as_deref());
         Ok(settings)
     }
 
@@ -77,7 +108,11 @@ impl Settings {
         );
         let path = data("settings.json")?;
         let prev = platform::startup_value()?;
-        let next = self.startup.then(platform::startup_command).transpose()?;
+        let next = self
+            .window
+            .startup
+            .then(|| platform::startup_command(self.window.silent))
+            .transpose()?;
         if prev != next {
             platform::set_startup(next.as_deref()).context("更新登录启动项失败")?;
         }
@@ -198,7 +233,13 @@ mod tests {
         assert_eq!(settings.theme, "dark");
         assert_eq!(settings.log_retention_days, 30);
         assert!(settings.auto_reload_after_save);
-        assert!(!settings.startup);
+        assert_eq!(settings.window, WindowPrefs::default());
+        let mut prefs = settings.window;
+        prefs.sync_login(Some(r#""C:\Tools\nginx-tool.exe" --tray"#));
+        assert!(prefs.startup && prefs.silent && prefs.close_to_tray);
+        prefs.close_to_tray = false;
+        let restored: WindowPrefs = serde_json::from_str(&serde_json::to_string(&prefs)?)?;
+        assert!(!restored.startup && restored.silent && !restored.close_to_tray);
         Ok(())
     }
     #[test]

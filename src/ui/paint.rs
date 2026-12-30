@@ -1,5 +1,8 @@
 use super::*;
-use std::cell::Cell;
+use cpui::IconName;
+mod scene;
+pub(super) use scene::{FRAME_TIMER, animate, hover, leave, suspend};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Tone {
@@ -15,7 +18,7 @@ pub(super) enum Tone {
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
-    Button(Tone),
+    Button(Tone, Option<IconName>),
     Field,
     Code,
     Read,
@@ -92,15 +95,14 @@ pub(super) enum Face {
     Title,
     Code,
     Brand,
-    Symbol,
     Heading,
-    Icon,
-    SmallIcon,
     Number,
 }
 pub(super) type Box4 = [i32; 4];
 enum Shape {
     Gutter(HWND, RECT),
+    Icon(RECT, IconName, u32),
+    Chart(RECT, Vec<usize>),
     Panel(RECT, u32, u32, i32),
     Text(RECT, String, Face, u32, bool),
 }
@@ -110,11 +112,13 @@ pub(super) struct View {
     pub colors: Palette,
     pub dpi: i32,
     pub dark: bool,
+    pub page: Page,
 }
 
 impl View {
     pub fn new(dpi: i32, dark: bool) -> Self {
         Self {
+            page: Page::Home,
             controls: Vec::new(),
             shapes: Vec::new(),
             colors: Palette::new(dark),
@@ -135,6 +139,12 @@ impl View {
         self.shapes
             .push(Shape::Panel(self.rect(b), fill, border, r * self.dpi / 96));
     }
+    pub fn chart(&mut self, b: Box4, data: &[usize]) {
+        self.shapes.push(Shape::Chart(self.rect(b), data.to_vec()));
+    }
+    pub fn icon(&mut self, b: Box4, name: IconName, color: u32) {
+        self.shapes.push(Shape::Icon(self.rect(b), name, color));
+    }
     pub fn card(&mut self, b: Box4) {
         self.panel(b, self.colors.card, self.colors.edge, 24);
     }
@@ -147,10 +157,20 @@ impl View {
             .push(Shape::Text(self.rect(b), text.into(), face, color, true));
     }
     pub fn button(&mut self, id: u16, b: Box4, text: impl Into<String>, tone: Tone) {
+        self.icon_button(id, b, None, text, tone);
+    }
+    pub fn icon_button(
+        &mut self,
+        id: u16,
+        b: Box4,
+        icon: impl Into<Option<IconName>>,
+        text: impl Into<String>,
+        tone: Tone,
+    ) {
         self.controls.push(Control {
             id,
             area: self.rect(b),
-            kind: Kind::Button(tone),
+            kind: Kind::Button(tone, icon.into()),
             text: text.into(),
         });
     }
@@ -197,7 +217,7 @@ fn rgb(color: u32) -> u32 {
     color.swap_bytes() >> 8
 }
 
-struct Fonts([HFONT; 11]);
+struct Fonts([HFONT; 5]);
 impl Fonts {
     fn new(dpi: i32) -> Self {
         let make = |size: i32, weight: u32, name: &str| unsafe {
@@ -225,12 +245,6 @@ impl Fonts {
             make(14, 600, base),
             make(25, 700, base),
             make(16, 400, "Consolas"),
-            make(18, 700, "Segoe UI"),
-            make(17, 400, "Segoe MDL2 Assets"),
-            make(17, 600, base),
-            make(15, 400, "Segoe MDL2 Assets"),
-            make(11, 400, "Segoe MDL2 Assets"),
-            make(24, 600, "Segoe UI"),
         ])
     }
 }
@@ -245,14 +259,14 @@ impl Drop for Fonts {
 }
 
 struct Paint {
-    view: View,
+    view: Rc<View>,
     fonts: Fonts,
 }
 type RowText = Box<dyn Fn(usize) -> Option<String>>;
 thread_local! {
     static ROWS:RefCell<std::collections::HashMap<u16,RowText>>=RefCell::new(std::collections::HashMap::new());
-    static PAINT:RefCell<Paint>=RefCell::new(Paint{view:View::new(96,false),fonts:Fonts::new(96)});
-    static HOVER:Cell<HWND>=const{Cell::new(null_mut())};
+    static PAINT:RefCell<Paint>=RefCell::new(Paint{view:Rc::new(View::new(96,false)),fonts:Fonts::new(96)});
+
 }
 
 pub(super) fn set_rows(id: u16, rows: RowText) {
@@ -264,22 +278,6 @@ pub(super) fn set_rows(id: u16, rows: RowText) {
 pub(super) fn clear_rows(id: u16) {
     ROWS.with_borrow_mut(|map| {
         map.remove(&id);
-    });
-}
-
-pub(super) fn hover(hwnd: HWND) {
-    HOVER.with(|v| {
-        let old = v.replace(hwnd);
-        if old != hwnd {
-            unsafe {
-                if !old.is_null() {
-                    InvalidateRect(old, null(), 0);
-                }
-                if !hwnd.is_null() {
-                    InvalidateRect(hwnd, null(), 0);
-                }
-            }
-        }
     });
 }
 
@@ -313,31 +311,19 @@ impl Paint {
             SelectObject(dc, font);
         }
     }
-    fn background(&self, dc: HDC, rect: RECT) {
-        self.panel(dc, rect, self.view.colors.bg, self.view.colors.bg, 0);
+    fn background(&self, hwnd: HWND, dc: HDC, rect: RECT) {
+        scene::blit(hwnd, dc, &self.view, rect, false);
         for shape in &self.view.shapes {
-            let bounds = match shape {
-                Shape::Gutter(_, r) | Shape::Panel(r, ..) | Shape::Text(r, ..) => r,
-            };
-            if bounds.right <= rect.left
-                || bounds.left >= rect.right
-                || bounds.bottom <= rect.top
-                || bounds.top >= rect.bottom
+            if let Shape::Gutter(owner, r) = shape
+                && r.left < rect.right
+                && r.right > rect.left
+                && r.top < rect.bottom
+                && r.bottom > rect.top
             {
-                continue;
-            }
-            match shape {
-                Shape::Gutter(hwnd, r) => self.gutter(dc, *hwnd, *r),
-                Shape::Panel(r, fill, border, radius) => {
-                    self.panel(dc, *r, *fill, *border, *radius)
-                }
-                Shape::Text(r, text, face, color, center) => {
-                    self.text(dc, *r, text, *face, *color, *center)
-                }
+                self.gutter(dc, *owner, *r);
             }
         }
     }
-
     fn gutter(&self, dc: HDC, hwnd: HWND, r: RECT) {
         unsafe {
             let code = GetDlgItem(hwnd, CODE.into());
@@ -506,205 +492,45 @@ impl Paint {
             );
             return;
         }
-        let Some(ctrl) = self
+        if let Some(ctrl) = self
             .view
             .controls
             .iter()
             .find(|v| u32::from(v.id) == d.CtlID)
-        else {
-            return;
-        };
-        let Kind::Button(tone) = ctrl.kind else {
-            return;
-        };
-        let hovered = HOVER.with(|v| v.get() == d.hwndItem);
-        let nav = matches!(tone, Tone::Nav | Tone::NavOn);
-        let back = if nav {
-            c.sidebar
-        } else if matches!(tone, Tone::Segment(_)) {
-            c.tint
-        } else {
-            c.card
-        };
-        self.panel(dc, r, back, back, 0);
-        if let Tone::Switch(on) = tone {
-            let cx = (r.left + r.right) / 2;
-            let cy = (r.top + r.bottom) / 2;
-            let track = if on {
-                c.ink
-            } else if self.view.dark {
-                0x555555
-            } else {
-                0xcccccc
-            };
-            let gap = if active { unit(7) } else { unit(9) };
-            let x = cx + if on { gap } else { -gap };
-            let thumb = if on { c.card } else { 0xffffff };
-            self.panel(
-                dc,
-                RECT {
-                    left: cx - unit(20),
-                    top: cy - unit(11),
-                    right: cx + unit(20),
-                    bottom: cy + unit(11),
-                },
-                track,
-                if focus || hovered { c.soft } else { track },
-                unit(22),
+        {
+            let hwnd = unsafe { GetParent(d.hwndItem) };
+            scene::button_state(
+                d.hwndItem,
+                active,
+                focus && d.itemState & ODS_NOFOCUSRECT == 0,
             );
-            self.panel(
-                dc,
-                RECT {
-                    left: x - unit(8),
-                    top: cy - unit(8),
-                    right: x + unit(8),
-                    bottom: cy + unit(8),
-                },
-                thumb,
-                thumb,
-                unit(16),
-            );
-            return;
-        }
-        let primary = if active || hovered {
-            if self.view.dark { 0xd6d6d6 } else { 0x373737 }
-        } else {
-            c.ink
-        };
-        let (fill, fg, border) = match tone {
-            Tone::NavOn => (c.nav, c.ink, c.nav),
-            Tone::Nav => {
-                let f = if hovered { c.nav } else { c.sidebar };
-                (f, if hovered { c.ink } else { c.soft }, f)
-            }
-            Tone::Primary => (primary, c.card, primary),
-            Tone::Danger => (
-                if hovered { c.tint } else { c.card },
-                if hovered { c.red } else { c.soft },
-                c.card,
-            ),
-            Tone::Flat => (
-                if hovered { c.tint } else { c.card },
-                if hovered { c.ink } else { c.soft },
-                c.card,
-            ),
-            Tone::Normal => (
-                if hovered || active { c.faint } else { c.card },
-                c.ink,
-                if hovered { c.muted } else { c.edge },
-            ),
-            Tone::Segment(true) => (
-                if self.view.dark { 0x404040 } else { c.card },
-                c.ink,
-                c.edge,
-            ),
-            Tone::Segment(false) => (c.tint, if hovered { c.ink } else { c.soft }, c.tint),
-            Tone::Switch(_) => return,
-        };
-        let frame = if (focus || active) && tone != Tone::Primary {
-            c.muted
-        } else {
-            border
-        };
-        self.panel(
-            dc,
-            r,
-            fill,
-            frame,
-            unit(if nav {
-                16
-            } else if matches!(tone, Tone::Segment(_)) {
-                12
-            } else {
-                15
-            }),
-        );
-        if active {
-            r.top += unit(2);
-        }
-        let face = if matches!(tone, Tone::NavOn | Tone::Primary | Tone::Segment(true)) {
-            Face::Strong
-        } else {
-            Face::Body
-        };
-        if let Some((symbol, label)) = ctrl.text.split_once('|') {
-            if label.is_empty() {
-                self.text(dc, r, symbol, Face::Symbol, fg, true);
-            } else if nav {
-                self.text(
-                    dc,
-                    RECT {
-                        right: r.left + unit(45),
-                        ..r
-                    },
-                    symbol,
-                    Face::Symbol,
-                    fg,
-                    true,
-                );
-                r.left += unit(44);
-                self.text(dc, r, label, face, fg, false);
-            } else {
-                let mut extent = SIZE::default();
-                let buf = wide(label);
-                unsafe {
-                    let old = SelectObject(dc, self.fonts.0[face as usize]);
-                    GetTextExtentPoint32W(dc, buf.as_ptr(), buf.len() as i32 - 1, &mut extent);
-                    SelectObject(dc, old);
-                }
-                let x = (r.left + r.right - extent.cx - unit(23)) / 2;
-                self.text(
-                    dc,
-                    RECT {
-                        left: x,
-                        right: x + unit(16),
-                        ..r
-                    },
-                    symbol,
-                    Face::Icon,
-                    fg,
-                    true,
-                );
-                r.left = x + unit(23);
-                self.text(dc, r, label, face, fg, false);
-            }
-        } else if let Some(label) = ctrl.text.strip_suffix("  ▾") {
-            self.text(
-                dc,
-                RECT {
-                    left: r.left + unit(12),
-                    right: r.right - unit(26),
-                    ..r
-                },
-                label,
-                Face::Body,
-                fg,
-                false,
-            );
-            self.text(
-                dc,
-                RECT {
-                    left: r.right - unit(29),
-                    ..r
-                },
-                "\u{e70d}",
-                Face::SmallIcon,
-                c.soft,
-                true,
-            );
-        } else {
-            self.text(dc, r, &ctrl.text, face, fg, true);
+            scene::blit(hwnd, dc, &self.view, ctrl.area, true);
         }
     }
 }
-
 pub(super) fn install(view: View) {
     PAINT.with_borrow_mut(|p| {
         if p.view.dpi != view.dpi {
             p.fonts = Fonts::new(view.dpi);
         }
-        p.view = view;
+        p.view = Rc::new(view);
     });
+}
+
+pub(super) fn refresh_memory(app: &App) {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(app.hwnd, &mut client) };
+    if client.right == 0 || client.bottom == 0 {
+        return;
+    }
+    let dpi = with_view(|v| v.dpi);
+    let view = app.view(client.right * 96 / dpi, client.bottom * 96 / dpi, dpi);
+    for shape in &view.shapes {
+        if let Shape::Chart(area, _) = shape {
+            unsafe { InvalidateRect(app.hwnd, area, 0) };
+        }
+    }
+    install(view);
 }
 
 pub(super) fn with_view<T>(f: impl FnOnce(&View) -> T) -> T {
@@ -739,7 +565,7 @@ pub(super) fn paint(hwnd: HWND) {
             let bitmap = CreateCompatibleBitmap(dc, width, height);
             let render = |target| {
                 PAINT.with_borrow(|p| {
-                    p.background(target, r);
+                    p.background(hwnd, target, r);
                     scroll::draw(hwnd, target, &p.view);
                 });
             };
@@ -766,6 +592,8 @@ pub(super) fn snapshot(app: &App, name: &str) {
     let Ok(dir) = std::env::var("NGINX_TOOL_SNAPSHOTS") else {
         return;
     };
+    // Capture the settled page, independent of how fast the previous test step ran.
+    suspend(app.hwnd);
     unsafe {
         let mut r = RECT::default();
         GetClientRect(app.hwnd, &mut r);
@@ -781,7 +609,7 @@ pub(super) fn snapshot(app: &App, name: &str) {
         assert!(!bits.is_null());
         let old = SelectObject(dc, bm);
         PAINT.with_borrow(|p| {
-            p.background(dc, r);
+            p.background(app.hwnd, dc, r);
             scroll::draw(app.hwnd, dc, &p.view);
         });
         for id in &app.visible {
