@@ -159,10 +159,21 @@ pub(in crate::ui) fn exercise(app: &mut App) -> Result<()> {
             );
         }
         app.render();
+        // This test has no message loop. Paint the resized edit before reading its range.
+        unsafe { UpdateWindow(app.control(CODE)) };
     };
     resize(app, 1380, 840);
     assert!(bar(app, CODE, false).unwrap().length > v.length);
-    assert!(bar(app, CODE, true).is_none_or(|b| b.max < h.max));
+    if let Some(wide) = bar(app, CODE, true) {
+        assert!(wide.page > h.page, "page {} -> {}", h.page, wide.page);
+        // Compare ranges at the same origin. EDIT can retain the old rightmost offset.
+        wide.seek(0);
+        if let Some(left) = bar(app, CODE, true) {
+            assert_eq!(left.pos, 0);
+            assert!(left.max < h.max, "range {} -> {}", h.max, left.max);
+            drag_to_end(app, &left);
+        }
+    }
     resize(app, 1100, 692);
     assert_eq!(bar(app, CODE, false).unwrap().travel, v.travel);
     assert_eq!(bar(app, CODE, true).unwrap().travel, h.travel);
