@@ -58,6 +58,7 @@ struct App {
     finishing_save: bool,
     polling: bool,
     pending: bool,
+    indicator: Option<tray::Indicator>,
     tray_menu: Option<POINT>,
     tray_job: Option<u16>,
     window_pending: Option<WindowPrefs>,
@@ -101,6 +102,7 @@ impl App {
             finishing_save: false,
             polling: false,
             pending: false,
+            indicator: None,
             tray_menu: None,
             tray_job: None,
             window_pending: None,
@@ -175,12 +177,24 @@ impl App {
         }
         true
     }
+    fn window_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd) != 0 && IsIconic(self.hwnd) == 0 }
+    }
+    fn poll_status(&mut self, visible: bool) {
+        if !self.busy && !self.settings.nginx_path.is_empty() {
+            self.submit(if visible {
+                Job::Status
+            } else {
+                Job::TrayStatus
+            });
+        }
+    }
     fn submit(&mut self, job: Job) {
         if self.busy {
             self.note("任务正在进行，请稍后再试", true);
             return;
         }
-        if matches!(job, Job::Status) {
+        if matches!(job, Job::Status | Job::TrayStatus) {
             if !self.polling {
                 self.polling = self.worker.tx.try_send(job).is_ok();
             }
@@ -214,12 +228,29 @@ impl App {
         }
     }
 
+    fn update_status(&mut self, status: Result<usize, String>, memory_changed: bool) {
+        self.polling = false;
+        let changed = self.status != status;
+        self.status = status;
+        self.sync_tray(false);
+        if !self.window_visible() {
+            return;
+        }
+        if changed {
+            self.render();
+        } else if self.page == Page::Home && memory_changed {
+            // Sampling must not resize or repaint the port list and editor.
+            paint::refresh_memory(self);
+        }
+    }
+
     fn receive(&mut self) {
         while let Ok(event) = self.worker.rx.try_recv() {
             match event {
                 Event::Settings(next) => {
                     if next.nginx_path != self.settings.nginx_path {
                         self.memory.clear();
+                        self.status = Err("等待读取".into());
                     }
                     if next.config_path != self.settings.config_path {
                         self.doc = None;
@@ -227,6 +258,7 @@ impl App {
                         self.category = None;
                     }
                     self.settings = next;
+                    self.sync_tray(false);
                     self.draft = self.settings.clone();
                     if self.page == Page::Settings {
                         self.fill_settings();
@@ -240,8 +272,14 @@ impl App {
                     self.settings.window = window;
                     self.draft.window = window;
                 }
+                Event::TrayStatus(status) => {
+                    // A count-only probe must not discard valid memory samples.
+                    if !matches!(status, Ok(1..)) {
+                        self.memory.clear();
+                    }
+                    self.update_status(status, false);
+                }
                 Event::Status(status, memory) => {
-                    self.polling = false;
                     let stale = self.sampled_at.is_some_and(|t| t.elapsed().as_secs() > 12);
                     let changed = match memory {
                         None => !self.memory.is_empty(),
@@ -261,13 +299,7 @@ impl App {
                         }
                         self.memory.push(bytes);
                     }
-                    if self.status != status {
-                        self.status = status;
-                        self.render();
-                    } else if self.page == Page::Home && changed {
-                        // Sampling must not resize or repaint the port list and editor.
-                        paint::refresh_memory(self);
-                    }
+                    self.update_status(status, changed);
                 }
                 Event::Ports(port, owners) => {
                     self.port = port;

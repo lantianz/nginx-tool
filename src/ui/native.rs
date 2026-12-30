@@ -2,9 +2,7 @@
 use super::*;
 use paint::Kind;
 use windows_sys::Win32::{
-    Graphics::Dwm::*,
-    System::LibraryLoader::GetModuleHandleW,
-    UI::{Controls::Dialogs::*, Shell::*},
+    Graphics::Dwm::*, System::LibraryLoader::GetModuleHandleW, UI::Controls::Dialogs::*,
 };
 
 const CLASS: *const u16 = w!("Lantianz.NginxTool");
@@ -388,7 +386,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             }
             WM_DESTROY => {
                 paint::suspend(hwnd);
-                tray::icon(hwnd, NIM_DELETE);
+                tray::remove(hwnd);
                 PostQuitMessage(0);
                 return 0;
             }
@@ -413,12 +411,6 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_SETTINGCHANGE => paint::suspend(hwnd),
             _ => {}
         }
-        if msg != 0 && RESTART.with(|id| *id == msg) {
-            if !tray::icon(hwnd, NIM_ADD) {
-                show(hwnd);
-            }
-            return 0;
-        }
         let handled = APP.with(|slot| {
             let Ok(mut guard) = slot.try_borrow_mut() else {
                 return false;
@@ -427,7 +419,16 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return false;
             };
             match msg {
+                _ if msg != 0 && RESTART.with(|id| *id == msg) => {
+                    if !app.sync_tray(true) {
+                        PostMessageW(hwnd, SHOW_APP, 0, 0);
+                    }
+                }
                 tray::CALLBACK => app.tray_event(wp, lp),
+                WM_SHOWWINDOW if wp != 0 => {
+                    app.render();
+                    app.poll_status(true);
+                }
                 WM_SIZE if wp != SIZE_MINIMIZED as usize => app.render(),
                 WM_SETTINGCHANGE => {
                     app.system_dark = platform::dark_mode();
@@ -451,15 +452,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         app.render();
                     }
                 }
-                WM_TIMER if wp == 1 => {
-                    if !app.busy
-                        && IsWindowVisible(hwnd) != 0
-                        && IsIconic(hwnd) == 0
-                        && !app.settings.nginx_path.is_empty()
-                    {
-                        app.submit(Job::Status);
-                    }
-                }
+                WM_TIMER if wp == 1 => app.poll_status(app.window_visible()),
                 worker::READY => {
                     app.receive();
                     if app.tray_menu.is_some() && !app.polling {
@@ -467,7 +460,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 }
                 WM_CLOSE if app.window_prefs().close_to_tray => {
-                    if tray::icon(hwnd, NIM_MODIFY) || tray::icon(hwnd, NIM_ADD) {
+                    if app.sync_tray(true) {
                         ShowWindow(hwnd, SW_HIDE);
                     } else {
                         app.note("系统托盘不可用，请关闭托盘设置后退出", true);
@@ -493,34 +486,32 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
     }
 }
 
-fn icon() -> HICON {
-    let mut pixels = [0u32; 32 * 32];
-    let mut mask = [0xffu8; 128];
-    for y in 0..32usize {
-        for x in 0..32usize {
-            let dx = 6usize.saturating_sub(x.min(31 - x));
-            let dy = 6usize.saturating_sub(y.min(31 - y));
-            if dx * dx + dy * dy > 38 {
-                continue;
-            }
-            let letter = (7..25).contains(&y)
-                && ((7..11).contains(&x)
-                    || (21..25).contains(&x)
-                    || x.abs_diff(9 + (y - 7) * 14 / 17) < 3);
-            pixels[y * 32 + x] = if letter { 0xffffffff } else { 0xff181818 };
-            mask[y * 4 + x / 8] &= !(0x80 >> (x % 8));
+pub(super) struct Icon(pub(super) HICON);
+
+impl Icon {
+    pub(super) fn load(running: bool, size: i32) -> std::io::Result<Self> {
+        // Numeric icon group IDs in build.rs. Own each size independently.
+        let id = if running { 102 } else { 101 };
+        let icon = unsafe {
+            LoadImageW(
+                GetModuleHandleW(null()),
+                id as *const u16,
+                IMAGE_ICON,
+                size,
+                size,
+                LR_DEFAULTCOLOR,
+            )
+        };
+        if icon.is_null() {
+            return Err(std::io::Error::last_os_error());
         }
+        Ok(Self(icon))
     }
-    unsafe {
-        CreateIcon(
-            GetModuleHandleW(null()),
-            32,
-            32,
-            1,
-            32,
-            mask.as_ptr(),
-            pixels.as_ptr().cast(),
-        )
+}
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        unsafe { DestroyIcon(self.0) };
     }
 }
 
@@ -617,11 +608,12 @@ pub(super) fn run() -> Result<()> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(null());
-        let logo = icon();
+        let logo = Icon::load(false, GetSystemMetrics(SM_CXICON))?;
+        let small = Icon::load(false, GetSystemMetrics(SM_CXSMICON))?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: instance,
-            hIcon: logo,
+            hIcon: logo.0,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             lpszClassName: CLASS,
             ..Default::default()
@@ -649,7 +641,8 @@ pub(super) fn run() -> Result<()> {
         if hwnd.is_null() {
             return Err(std::io::Error::last_os_error().into());
         }
-        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, logo as isize);
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, logo.0 as isize);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small.0 as isize);
         let mut app = App::new(hwnd)?;
         if app.admin {
             // Explorer and a second launch can run at medium integrity. These
@@ -666,7 +659,7 @@ pub(super) fn run() -> Result<()> {
         if let Some(warning) = warning {
             app.notice = warning;
         }
-        tray::icon(hwnd, NIM_ADD);
+        app.sync_tray(true);
         app.submit(Job::Init(initial));
         APP.with_borrow_mut(|slot| *slot = Some(app));
         SetTimer(hwnd, 1, 4000, None);
@@ -699,7 +692,33 @@ pub(super) fn run() -> Result<()> {
             DispatchMessageW(&msg);
         }
         APP.with_borrow_mut(|slot| *slot = None);
-        DestroyIcon(logo);
+        UnregisterClassW(CLASS, instance);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_icons_have_distinct_colors() -> Result<()> {
+    for size in [16, 20, 24, 32, 48, 256] {
+        for running in [false, true] {
+            let icon = Icon::load(running, size)?;
+            unsafe {
+                let mut info = ICONINFO::default();
+                assert_ne!(GetIconInfo(icon.0, &mut info), 0);
+                let dc = CreateCompatibleDC(null_mut());
+                let old = SelectObject(dc, info.hbmColor);
+                let background = GetPixel(dc, size / 2, size / 8);
+                let letter = GetPixel(dc, size / 2, size / 2);
+                SelectObject(dc, old);
+                DeleteDC(dc);
+                DeleteObject(info.hbmColor);
+                DeleteObject(info.hbmMask);
+                assert_eq!(letter, 0xffffff);
+                let green = (background >> 8) & 255;
+                assert_eq!(green > 128 && green > (background & 255), running);
+            }
+        }
     }
     Ok(())
 }
@@ -881,14 +900,42 @@ fn hidden_window_navigation() -> Result<()> {
         // Drive the real window procedure, with only shell registration stubbed out.
         app.navigate(Page::Settings);
         app.set(CONF, "unsaved.conf");
+        let (tx, jobs) = std::sync::mpsc::sync_channel(2);
+        let (events, rx) = std::sync::mpsc::channel();
+        app.worker = Worker { tx, rx };
         APP.with_borrow_mut(|slot| *slot = Some(app));
         SendMessageW(hwnd, WM_CLOSE, 0, 0);
         assert_ne!(IsWindow(hwnd), 0);
         assert_eq!(IsWindowVisible(hwnd), 0);
+        for (count, expected, samples) in [
+            (Ok(2), tray::Indicator::Running, 1),
+            (Ok(0), tray::Indicator::Stopped, 0),
+            (Ok(1), tray::Indicator::Running, 0),
+            (Err("权限不足".into()), tray::Indicator::Unknown, 0),
+        ] {
+            SendMessageW(hwnd, WM_TIMER, 1, 0);
+            SendMessageW(hwnd, WM_TIMER, 1, 0);
+            assert!(matches!(jobs.try_recv(), Ok(Job::TrayStatus)));
+            assert!(jobs.try_recv().is_err());
+            events.send(Event::TrayStatus(count))?;
+            SendMessageW(hwnd, worker::READY, 0, 0);
+            APP.with_borrow(|slot| {
+                let app = slot.as_ref().unwrap();
+                assert_eq!(app.indicator, Some(expected));
+                assert_eq!(app.memory.len(), samples);
+            });
+            assert_eq!(IsWindowVisible(hwnd), 0);
+        }
         SendMessageW(hwnd, SHOW_APP, 0, 0);
         assert_ne!(IsWindowVisible(hwnd), 0);
+        assert!(matches!(jobs.try_recv(), Ok(Job::Status)));
+        events.send(Event::Status(Ok(1), Some(12 << 20)))?;
+        SendMessageW(hwnd, worker::READY, 0, 0);
+        APP.with_borrow_mut(|slot| slot.as_mut().unwrap().indicator = None);
+        SendMessageW(hwnd, RESTART.with(|id| *id), 0, 0);
         APP.with_borrow_mut(|slot| {
             let app = slot.as_mut().unwrap();
+            assert_eq!(app.indicator, Some(tray::Indicator::Running));
             assert_eq!(app.get(CONF), "unsaved.conf");
             app.set(CONF, &app.settings.config_path);
             app.settings.window.close_to_tray = false;
@@ -903,6 +950,15 @@ fn hidden_window_navigation() -> Result<()> {
         });
         SendMessageW(hwnd, WM_CLOSE, 0, 0);
         assert_eq!(IsWindowVisible(hwnd), 0);
+        events.send(Event::Settings(Settings::default()))?;
+        SendMessageW(hwnd, worker::READY, 0, 0);
+        SendMessageW(hwnd, WM_TIMER, 1, 0);
+        assert!(jobs.try_recv().is_err());
+        APP.with_borrow(|slot| {
+            let app = slot.as_ref().unwrap();
+            assert_eq!(app.indicator, Some(tray::Indicator::Unconfigured));
+            assert!(app.memory.is_empty());
+        });
         SendMessageW(hwnd, EXIT_APP, 0, 0);
         assert_eq!(IsWindow(hwnd), 0);
         APP.with_borrow_mut(|slot| *slot = None);

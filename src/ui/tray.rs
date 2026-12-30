@@ -18,29 +18,62 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-pub(super) fn icon(hwnd: HWND, operation: u32) -> bool {
-    if cfg!(test) {
-        // The off-screen test window must never register a real shell icon.
-        return true;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Indicator {
+    Unconfigured,
+    Unknown,
+    Stopped,
+    Running,
+}
+
+impl Indicator {
+    fn from_app(app: &App) -> Self {
+        match app.status {
+            _ if app.settings.nginx_path.is_empty() => Self::Unconfigured,
+            Err(_) => Self::Unknown,
+            Ok(0) => Self::Stopped,
+            Ok(_) => Self::Running,
+        }
     }
-    let mut item = data(hwnd);
-    unsafe {
-        if matches!(operation, NIM_ADD | NIM_MODIFY) {
-            item.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
-            item.uCallbackMessage = CALLBACK;
-            item.hIcon = SendMessageW(hwnd, WM_GETICON, ICON_SMALL as usize, 0) as HICON;
-            let tip = wide("Nginx Tool");
-            item.szTip[..tip.len()].copy_from_slice(&tip);
-        }
-        if Shell_NotifyIconW(operation, &item) == 0 {
+
+    fn show(self, hwnd: HWND) -> bool {
+        let size = unsafe { GetSystemMetrics(SM_CXSMICON) };
+        let Ok(icon) = native::Icon::load(self == Self::Running, size) else {
             return false;
+        };
+        let mut item = data(hwnd);
+        item.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+        item.uCallbackMessage = CALLBACK;
+        item.hIcon = icon.0;
+        let tip = wide(match self {
+            Self::Unconfigured => "Nginx Tool · 未配置",
+            Self::Unknown => "Nginx Tool · 状态未知",
+            Self::Stopped => "Nginx Tool · 已停止",
+            Self::Running => "Nginx Tool · 运行中",
+        });
+        item.szTip[..tip.len()].copy_from_slice(&tip);
+        // Off-screen tests still load the real icons but never touch Explorer.
+        if cfg!(test) {
+            return true;
         }
-        if operation == NIM_ADD {
+        unsafe {
+            if Shell_NotifyIconW(NIM_MODIFY, &item) != 0 {
+                return true;
+            }
+            if Shell_NotifyIconW(NIM_ADD, &item) == 0 {
+                return false;
+            }
             item.Anonymous.uVersion = NOTIFYICON_VERSION_4;
             Shell_NotifyIconW(NIM_SETVERSION, &item);
         }
+        true
     }
-    true
+}
+
+pub(super) fn remove(hwnd: HWND) {
+    if !cfg!(test) {
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &data(hwnd)) };
+    }
 }
 
 // Never put paths, command output or configuration details on the lock screen.
@@ -130,11 +163,11 @@ impl State {
             for (id, text) in [
                 (RESTORE, "显示主窗口"),
                 (0, ""),
-                (START, "启动 Nginx"),
+                (START, "启动"),
                 (RELOAD, "重载配置"),
                 (TEST, "校验配置"),
-                (RESTART, "重启 Nginx…"),
-                (STOP, "停止 Nginx…"),
+                (RESTART, "重启"),
+                (STOP, "停止"),
                 (0, ""),
                 (HOME, "端口查询"),
                 (CONFIG, "配置管理"),
@@ -142,7 +175,7 @@ impl State {
                 (PREFS, "应用设置"),
                 (LOGIN, "开机自启"),
                 (0, ""),
-                (EXIT, "退出 Nginx Tool"),
+                (EXIT, "退出"),
             ] {
                 if id == 0 {
                     AppendMenuW(menu, MF_SEPARATOR, 0, null());
@@ -181,14 +214,22 @@ pub(super) fn popup(hwnd: HWND, point: POINT, state: State) -> u16 {
         ) as u16;
         DestroyMenu(menu);
         PostMessageW(hwnd, WM_NULL, 0, 0);
-        if selected == 0 {
-            icon(hwnd, NIM_SETFOCUS);
+        if selected == 0 && !cfg!(test) {
+            Shell_NotifyIconW(NIM_SETFOCUS, &data(hwnd));
         }
         selected
     }
 }
 
 impl App {
+    pub(super) fn sync_tray(&mut self, force: bool) -> bool {
+        let next = Indicator::from_app(self);
+        if force || self.indicator != Some(next) {
+            self.indicator = next.show(self.hwnd).then_some(next);
+        }
+        self.indicator.is_some()
+    }
+
     pub(super) fn tray_event(&mut self, wp: WPARAM, lp: LPARAM) {
         let event = lp as u16 as u32;
         let legacy = lp >> 16 == 0;
@@ -216,7 +257,7 @@ impl App {
         self.tray_menu = Some(point);
         let state = State::from_app(self);
         if state.configured && !state.busy {
-            self.submit(Job::Status);
+            self.submit(Job::TrayStatus);
         }
         // Bound the wait even when the executable is on a slow network drive.
         if !self.polling || unsafe { SetTimer(self.hwnd, MENU_TIMER, 150, None) } == 0 {
@@ -333,11 +374,12 @@ pub(super) fn exercise(app: &mut App) -> Result<()> {
     app.tray_action(HOME);
     assert!(app.page == Page::Home);
     app.tray_event(0, (1 << 16) | WM_CONTEXTMENU as isize);
-    assert!(matches!(jobs.try_recv(), Ok(Job::Status)));
+    assert!(matches!(jobs.try_recv(), Ok(Job::TrayStatus)));
     assert!(app.polling && app.tray_menu.take().is_some());
     unsafe { KillTimer(app.hwnd, MENU_TIMER) };
-    events.send(Event::Status(Ok(0), None))?;
+    events.send(Event::TrayStatus(Ok(0)))?;
     app.receive();
+    assert_eq!(app.indicator, Some(Indicator::Stopped));
     assert!(app.memory.is_empty());
     app.tray_action(RELOAD);
     assert!(jobs.try_recv().is_err());
@@ -346,6 +388,7 @@ pub(super) fn exercise(app: &mut App) -> Result<()> {
     events.send(Event::Status(Ok(2), Some(16 << 20)))?;
     events.send(Event::Done(Ok("Nginx 已启动".into())))?;
     app.receive();
+    assert_eq!(app.indicator, Some(Indicator::Running));
     assert_eq!(app.memory, [16 << 20]);
     unsafe { ValidateRect(app.hwnd, null()) };
     for sample in 1..=HISTORY_LEN {
@@ -395,6 +438,24 @@ mod tests {
             assert!(!menu.is_null());
             let flags = |id: u16| unsafe { GetMenuState(menu, id.into(), MF_BYCOMMAND) };
             let enabled = |id| flags(id) & MF_GRAYED == 0;
+            for (id, title) in [
+                (START, "启动"),
+                (RESTART, "重启"),
+                (STOP, "停止"),
+                (EXIT, "退出"),
+            ] {
+                let mut text = [0; 32];
+                let len = unsafe {
+                    GetMenuStringW(
+                        menu,
+                        id.into(),
+                        text.as_mut_ptr(),
+                        text.len() as i32,
+                        MF_BYCOMMAND,
+                    )
+                };
+                assert_eq!(String::from_utf16_lossy(&text[..len as usize]), title);
+            }
             assert_eq!(
                 unsafe { GetMenuDefaultItem(menu, 0, 0) },
                 u32::from(RESTORE)

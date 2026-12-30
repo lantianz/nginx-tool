@@ -21,6 +21,7 @@ pub enum Job {
     Settings(Settings),
     Window(WindowPrefs),
     Status,
+    TrayStatus,
     Process(Action),
     Inspect(u16),
     Release(u16, Vec<Owner>, bool),
@@ -39,6 +40,7 @@ pub enum Event {
     Settings(Settings),
     Window(WindowPrefs),
     Status(Result<usize, String>, Option<usize>),
+    TrayStatus(Result<usize, String>),
     Ports(u16, Vec<Owner>),
     Detail(String),
     Document(Arc<Document>, bool),
@@ -69,11 +71,10 @@ pub fn start(window: isize) -> Result<Worker> {
             };
             let mut settings = Settings::default();
             while let Ok(job) = jobs.recv() {
-                let poll = matches!(job, Job::Status);
+                let poll = matches!(job, Job::Status | Job::TrayStatus);
                 let silent = matches!(
                     job,
-                    Job::Status
-                        | Job::Logs
+                    Job::Logs
                         | Job::Format(..)
                         | Job::Locate(..)
                         | Job::Detail(_)
@@ -128,6 +129,12 @@ pub fn start(window: isize) -> Result<Worker> {
                         }
                         Job::Status => {
                             send(status(&settings));
+                            Ok(String::new())
+                        }
+                        Job::TrayStatus => {
+                            send(Event::TrayStatus(
+                                nginx::count(&settings).map_err(|e| e.to_string()),
+                            ));
                             Ok(String::new())
                         }
                         Job::Process(action) => nginx::run(&settings, action),
