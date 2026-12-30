@@ -148,7 +148,7 @@ pub(in crate::ui) fn exercise(app: &mut App) -> Result<()> {
     assert_eq!(app.send(CODE, EM_GETFIRSTVISIBLELINE, 0, 0), v.max as isize);
     let resize = |app: &mut App, width, height| {
         unsafe {
-            SetWindowPos(
+            let ok = SetWindowPos(
                 app.hwnd,
                 null_mut(),
                 0,
@@ -157,6 +157,10 @@ pub(in crate::ui) fn exercise(app: &mut App) -> Result<()> {
                 height,
                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
+            assert_ne!(ok, 0);
+            let mut r = RECT::default();
+            assert_ne!(GetWindowRect(app.hwnd, &mut r), 0);
+            assert_eq!((r.right - r.left, r.bottom - r.top), (width, height));
         }
         app.render();
         // This test has no message loop. Paint the resized edit before reading its range.
@@ -166,13 +170,11 @@ pub(in crate::ui) fn exercise(app: &mut App) -> Result<()> {
     assert!(bar(app, CODE, false).unwrap().length > v.length);
     if let Some(wide) = bar(app, CODE, true) {
         assert!(wide.page > h.page, "page {} -> {}", h.page, wide.page);
-        // Compare ranges at the same origin. EDIT can retain the old rightmost offset.
+        assert!(wide.max < h.max, "range {} -> {}", h.max, wide.max);
         wide.seek(0);
-        if let Some(left) = bar(app, CODE, true) {
-            assert_eq!(left.pos, 0);
-            assert!(left.max < h.max, "range {} -> {}", h.max, left.max);
-            drag_to_end(app, &left);
-        }
+        let left = bar(app, CODE, true).unwrap();
+        assert_eq!(left.pos, 0);
+        drag_to_end(app, &left);
     }
     resize(app, 1100, 692);
     assert_eq!(bar(app, CODE, false).unwrap().travel, v.travel);

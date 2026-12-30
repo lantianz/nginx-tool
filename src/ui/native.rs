@@ -363,6 +363,11 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     x: 900 * dpi / 96,
                     y: 620 * dpi / 96,
                 };
+                // The off-screen test window must fit both test sizes even on a small CI desktop.
+                #[cfg(test)]
+                {
+                    (*(lp as *mut MINMAXINFO)).ptMaxTrackSize = POINT { x: 1380, y: 840 };
+                }
                 return 0;
             }
             WM_DPICHANGED => {
