@@ -1,0 +1,299 @@
+use crate::{
+    config::{self, Document, Edit},
+    history::{self, Change, Entry},
+    nginx::{self, Action},
+    ports::{self, Owner},
+    storage::{self, Settings},
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+
+pub const READY: u32 = WM_APP + 1;
+pub enum Job {
+    Init,
+    Settings(Settings),
+    Startup(bool),
+    Status,
+    Process(Action),
+    Inspect(u16),
+    Release(u16, Vec<Owner>, bool),
+    Detail(Owner),
+    Load,
+    Change(Arc<Document>, Edit),
+    Format(String, bool),
+    Locate(String, String, usize),
+    Logs,
+    Clear,
+    OpenConfig(String),
+    About,
+}
+
+pub enum Event {
+    Settings(Settings),
+    Startup(bool),
+    Status(Result<usize, String>),
+    Ports(u16, Vec<Owner>),
+    Detail(String),
+    Document(Arc<Document>, bool),
+    Formatted(String),
+    Located(usize, usize),
+    Logs(Vec<Arc<Entry>>),
+    Done(Result<String, String>),
+}
+
+pub struct Worker {
+    pub tx: SyncSender<Job>,
+    pub rx: Receiver<Event>,
+}
+
+pub fn start(window: isize) -> Result<Worker> {
+    // One optional status probe and one user command may coexist.
+    let (tx, jobs) = mpsc::sync_channel(2);
+    let (events, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("nginx-worker".into())
+        .spawn(move || {
+            let send = |event| {
+                if events.send(event).is_ok() {
+                    unsafe {
+                        PostMessageW(window as _, READY, 0, 0);
+                    }
+                }
+            };
+            let mut settings = Settings::default();
+            while let Ok(job) = jobs.recv() {
+                let poll = matches!(job, Job::Status);
+                let silent = matches!(
+                    job,
+                    Job::Status
+                        | Job::Logs
+                        | Job::Format(..)
+                        | Job::Locate(..)
+                        | Job::Detail(_)
+                        | Job::Clear
+                        | Job::About
+                );
+                let refresh = matches!(
+                    job,
+                    Job::Init | Job::Settings(_) | Job::Process(_) | Job::Release(..)
+                );
+                let mut logs_ok = true;
+                let added = std::cell::Cell::new(false);
+                let mut log = |level: &str, message: &str, change: Option<Change>, days: u32| {
+                    added.set(true);
+                    let save = || -> Result<()> {
+                        let mut entries: Vec<Entry> =
+                            storage::read_json(&storage::data("logs.json")?)?;
+                        entries.insert(0, Entry::new(level, message, change));
+                        history::store(&mut entries, days)
+                    };
+                    logs_ok &= save().is_ok();
+                };
+                let result = (|| -> Result<String> {
+                    match job {
+                        Job::Init => {
+                            settings = Settings::load()?;
+                            send(Event::Settings(settings.clone()));
+                            let mut entries: Vec<Entry> =
+                                storage::read_json(&storage::data("logs.json")?)?;
+                            if !entries.is_empty() {
+                                history::store(&mut entries, settings.log_retention_days)?;
+                            }
+                            Ok(String::new())
+                        }
+                        Job::Settings(next) => {
+                            next.save()?;
+                            settings = next;
+                            send(Event::Settings(settings.clone()));
+                            Ok("设置已保存".into())
+                        }
+                        Job::Startup(enabled) => {
+                            let command =
+                                enabled.then(crate::platform::startup_command).transpose()?;
+                            crate::platform::set_startup(command.as_deref())
+                                .context("更新登录启动项失败")?;
+                            settings.startup = enabled;
+                            send(Event::Startup(enabled));
+                            Ok(if enabled {
+                                "已开启登录时启动"
+                            } else {
+                                "已关闭登录时启动"
+                            }
+                            .into())
+                        }
+                        Job::Status => {
+                            send(status(&settings));
+                            Ok(String::new())
+                        }
+                        Job::Process(action) => nginx::run(&settings, action),
+                        Job::Inspect(port) => {
+                            let rows = ports::inspect(port)?;
+                            let msg = format!("端口 {port} · {} 个占用进程", rows.len());
+                            send(Event::Ports(port, rows));
+                            Ok(msg)
+                        }
+                        Job::Detail(owner) => {
+                            send(Event::Detail(ports::detail(&owner)?));
+                            Ok(String::new())
+                        }
+                        Job::Release(port, owners, all) => {
+                            let result = ports::release(port, &owners, all);
+                            send(Event::Ports(port, ports::inspect(port)?));
+                            result
+                        }
+                        Job::Load => {
+                            let doc = storage::load_config(&settings.config()?)?;
+                            send(Event::Document(Arc::new(doc), false));
+                            Ok("已读取配置".into())
+                        }
+                        Job::Change(doc, edit) => {
+                            let file = settings.config()?;
+                            let action = match edit {
+                                Edit::Toggle(i)
+                                    if doc.servers.get(i).is_some_and(|s| s.enabled) =>
+                                {
+                                    "停用 Server"
+                                }
+                                Edit::Toggle(_) => "恢复 Server",
+                                Edit::Delete(_) => "删除 Server",
+                                Edit::Save { index: None, .. } => "新增 Server",
+                                Edit::Save { .. } => "更新 Server",
+                                Edit::Format => "格式化全文",
+                            };
+                            let (next, index) = doc.change(edit)?;
+                            storage::replace(&file, &doc.source, &next.source, |path| {
+                                nginx::test(&settings, path).map(|_| ())
+                            })?;
+                            let next = Arc::new(next);
+                            send(Event::Document(next.clone(), true));
+                            let change = Change::between(&settings.config_path, &doc, &next, index);
+                            log("成功", action, Some(change), settings.log_retention_days);
+                            if settings.auto_reload_after_save {
+                                if nginx::count(&settings).is_ok_and(|n| n == 0) {
+                                    return Ok("配置已保存 · Nginx 未运行，已跳过重载".into());
+                                }
+                                match nginx::run(&settings, Action::Reload) {
+                                    Ok(msg) => {
+                                        log("成功", &msg, None, settings.log_retention_days);
+                                        Ok(format!("已保存 · {msg}"))
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("配置已保存，后台重载失败\n{e:#}");
+                                        log("警告", &msg, None, settings.log_retention_days);
+                                        anyhow::bail!("{msg}")
+                                    }
+                                }
+                            } else {
+                                Ok("配置已保存 · 自动重载已关闭".into())
+                            }
+                        }
+                        Job::Format(text, nested) => {
+                            send(Event::Formatted(config::indent(
+                                &text,
+                                usize::from(nested),
+                            )?));
+                            Ok("已格式化草稿，尚未保存".into())
+                        }
+                        Job::Locate(text, q, from) => {
+                            let query = q.trim().to_lowercase();
+                            let matches: Vec<_> = config::locations(&text)?
+                                .into_iter()
+                                .filter(|(k, _)| k.to_lowercase().contains(&query))
+                                .collect();
+                            ensure!(!matches.is_empty(), "没有匹配的 Location");
+                            let (name, span) = &matches[from % matches.len()];
+                            let start = text[..span.start].encode_utf16().count();
+                            let end = start + text[span.clone()].encode_utf16().count();
+                            send(Event::Located(start, end));
+                            Ok(format!(
+                                "location {name} · {}/{}",
+                                from % matches.len() + 1,
+                                matches.len()
+                            ))
+                        }
+                        Job::Logs => {
+                            let mut entries: Vec<Entry> =
+                                storage::read_json(&storage::data("logs.json")?)?;
+                            history::retain(
+                                &mut entries,
+                                settings.log_retention_days,
+                                history::now(),
+                            );
+                            send(Event::Logs(entries.into_iter().map(Arc::new).collect()));
+                            Ok(String::new())
+                        }
+                        Job::Clear => {
+                            history::store(&mut vec![], settings.log_retention_days)?;
+                            send(Event::Logs(vec![]));
+                            Ok("日志已清空".into())
+                        }
+                        Job::OpenConfig(path) => {
+                            let file = std::path::Path::new(&path);
+                            ensure!(file.is_absolute() && file.is_file(), "请选择有效的配置文件");
+                            let dir = std::env::var_os("SystemRoot").context("找不到系统目录")?;
+                            std::process::Command::new(
+                                std::path::PathBuf::from(dir).join("System32/notepad.exe"),
+                            )
+                            .arg(file)
+                            .spawn()?;
+                            Ok("已在记事本打开配置".into())
+                        }
+                        Job::About => {
+                            use std::ptr::null;
+                            use windows_sys::{
+                                Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOW},
+                                core::w,
+                            };
+                            let result = unsafe {
+                                ShellExecuteW(
+                                    std::ptr::null_mut(),
+                                    w!("open"),
+                                    w!("https://github.com/lantianz/nginx-tool"),
+                                    null(),
+                                    null(),
+                                    SW_SHOW,
+                                )
+                            };
+                            ensure!(result as isize > 32, "无法打开项目主页");
+                            Ok(String::new())
+                        }
+                    }
+                })();
+                if poll {
+                    continue;
+                }
+                if refresh {
+                    send(status(&settings));
+                }
+                if !silent && !added.get() {
+                    let (level, msg) = match &result {
+                        Ok(msg) => ("成功", msg.clone()),
+                        Err(e) => ("错误", format!("{e:#}")),
+                    };
+                    if !msg.is_empty() {
+                        log(level, &msg, None, settings.log_retention_days);
+                    }
+                }
+                send(Event::Done(if !logs_ok {
+                    Err(format!(
+                        "{} · 操作日志写入失败",
+                        result.unwrap_or_else(|e| format!("{e:#}"))
+                    ))
+                } else {
+                    result.map_err(|e| format!("{e:#}"))
+                }));
+            }
+        })?;
+    Ok(Worker { tx, rx })
+}
+
+fn status(settings: &Settings) -> Event {
+    Event::Status(nginx::count(settings).map_err(|e| e.to_string()))
+}

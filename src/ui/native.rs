@@ -1,0 +1,780 @@
+//! Window and control lifetime is confined to the message thread.
+use super::*;
+use layout::id::*;
+use paint::Kind;
+use windows_sys::Win32::{
+    Graphics::Dwm::*,
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{Controls::Dialogs::*, Shell::*},
+};
+
+const CLASS: *const u16 = w!("Lantianz.NginxTool");
+pub(super) const SHOW_APP: u32 = WM_APP + 3;
+const REFILTER: usize = 2;
+thread_local! {
+    static APP:RefCell<Option<App>>=const{RefCell::new(None)};
+    static RESTART:u32=unsafe{RegisterWindowMessageW(w!("TaskbarCreated"))};
+}
+
+pub(super) fn message(hwnd: HWND, text: &str, confirm: bool) -> bool {
+    let flags = if confirm {
+        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND
+    } else {
+        MB_OK | MB_ICONINFORMATION
+    };
+    let ok = unsafe { MessageBoxW(hwnd, wide(text).as_ptr(), w!("Nginx Tool"), flags) };
+    if !hwnd.is_null() {
+        unsafe {
+            PostMessageW(hwnd, worker::READY, 0, 0);
+        }
+    }
+    ok == IDYES
+}
+
+pub(super) fn choose(hwnd: HWND, exe: bool) -> Option<String> {
+    let mut buf = vec![0; 32768];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFile: buf.as_mut_ptr(),
+        nMaxFile: buf.len() as u32,
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+        lpstrFilter: if exe {
+            w!("Nginx\0nginx.exe\0")
+        } else {
+            w!("Nginx 配置\0*.conf\0全部文件\0*.*\0")
+        },
+        ..Default::default()
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut dialog) };
+    unsafe {
+        PostMessageW(hwnd, worker::READY, 0, 0);
+    }
+    (ok != 0).then(|| {
+        String::from_utf16_lossy(&buf[..buf.iter().position(|v| *v == 0).unwrap_or(buf.len())])
+    })
+}
+
+fn popup(hwnd: HWND, x: i32, y: i32, labels: &[&str]) -> Option<usize> {
+    unsafe {
+        let menu = CreatePopupMenu();
+        for (i, t) in labels.iter().enumerate() {
+            AppendMenuW(menu, MF_STRING, i + 1, wide(&t.replace('&', "&&")).as_ptr());
+        }
+        SetForegroundWindow(hwnd);
+        let n = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, hwnd, null());
+        DestroyMenu(menu);
+        PostMessageW(hwnd, worker::READY, 0, 0);
+        (n as usize).checked_sub(1)
+    }
+}
+
+pub(super) fn show(hwnd: HWND) {
+    unsafe {
+        ShowWindow(
+            hwnd,
+            if IsIconic(hwnd) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            },
+        );
+        SetForegroundWindow(hwnd);
+    }
+}
+
+fn show_tray_menu(hwnd: HWND) {
+    unsafe { KillTimer(hwnd, tray::MENU_TIMER) };
+    // TrackPopupMenu runs a nested message loop. Let worker results through.
+    let Some((point, state)) = APP.with(|slot| {
+        let mut guard = slot.try_borrow_mut().ok()?;
+        let app = guard.as_mut()?;
+        let state = tray::State::from_app(app);
+        Some((app.tray_menu.take()?, state))
+    }) else {
+        return;
+    };
+    let id = tray::popup(hwnd, point, state);
+    if id == 0 {
+        return;
+    }
+    if id == tray::EXIT {
+        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+        return;
+    }
+    if matches!(id, tray::RESTORE | HOME | CONFIG | LOGS | PREFS) {
+        show(hwnd);
+    }
+    APP.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut()
+            && let Some(app) = guard.as_mut()
+        {
+            app.tray_action(id);
+        }
+    });
+}
+
+impl App {
+    pub(super) fn control(&self, id: u16) -> HWND {
+        unsafe { GetDlgItem(self.hwnd, id.into()) }
+    }
+    pub(super) fn send(&self, id: u16, message: u32, w: usize, l: isize) -> isize {
+        unsafe { SendMessageW(self.control(id), message, w, l) }
+    }
+    pub(super) fn set(&self, id: u16, text: &str) {
+        let value = if matches!(id, CODE | PORT_DETAIL | LOG_DETAIL) {
+            config::normalize(text, "\r\n")
+        } else {
+            text.to_owned()
+        };
+        unsafe {
+            SetWindowTextW(self.control(id), wide(&value).as_ptr());
+        }
+    }
+    pub(super) fn get(&self, id: u16) -> String {
+        unsafe {
+            let hwnd = self.control(id);
+            let mut buf = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            String::from_utf16_lossy(&buf[..len as usize])
+        }
+    }
+    pub(super) fn selected(&self, id: u16) -> Option<usize> {
+        self.send(id, LB_GETCURSEL, 0, 0).try_into().ok()
+    }
+    pub(super) fn rows(
+        &self,
+        id: u16,
+        count: usize,
+        empty: &'static str,
+        row: impl Fn(usize) -> Option<String> + 'static,
+    ) {
+        if self.control(id).is_null() {
+            return;
+        }
+        // LBS_NODATA asks for text only for visible rows, including during scrolling.
+        paint::set_rows(
+            id,
+            Box::new(move |i| {
+                if count == 0 {
+                    Some(empty.into())
+                } else {
+                    row(i)
+                }
+            }),
+        );
+        self.send(id, LB_SETCOUNT, count.max(1), 0);
+        self.send(id, LB_SETCURSEL, if count == 0 { usize::MAX } else { 0 }, 0);
+        self.send(id, LB_SETTOPINDEX, 0, 0);
+        unsafe {
+            InvalidateRect(self.control(id), null(), 1);
+        }
+    }
+    pub(super) fn menu(&self, id: u16, labels: &[&str]) -> Option<usize> {
+        let mut r = RECT::default();
+        unsafe {
+            GetWindowRect(self.control(id), &mut r);
+        }
+        popup(self.hwnd, r.left, r.bottom, labels)
+    }
+
+    pub(super) fn render(&mut self) {
+        unsafe {
+            let mut r = RECT::default();
+            GetClientRect(self.hwnd, &mut r);
+            if r.right == 0 || r.bottom == 0 {
+                return;
+            }
+            let dpi = (GetDpiForWindow(self.hwnd) as i32).max(96);
+            let view = self.view(r.right * 96 / dpi, r.bottom * 96 / dpi, dpi);
+            let controls = view.controls.clone();
+            let dark = i32::from(view.dark);
+            if self.dark != Some(view.dark) {
+                DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                    (&dark as *const i32).cast(),
+                    4,
+                );
+                self.dark = Some(view.dark);
+            }
+            paint::install(view);
+            for id in self.visible.drain(..) {
+                if !controls.iter().any(|ctrl| ctrl.id == id) {
+                    ShowWindow(GetDlgItem(self.hwnd, id.into()), SW_HIDE);
+                }
+            }
+            for ctrl in controls {
+                self.visible.push(ctrl.id);
+                let id = ctrl.id;
+                let mut hwnd = self.control(id);
+                let b = ctrl.area;
+                if hwnd.is_null() {
+                    let (class, style) = match ctrl.kind {
+                        Kind::Button(_) => (w!("BUTTON"), BS_OWNERDRAW as u32),
+                        Kind::List => (
+                            w!("LISTBOX"),
+                            (LBS_NOTIFY
+                                | LBS_OWNERDRAWFIXED
+                                | LBS_NODATA
+                                | LBS_NOINTEGRALHEIGHT
+                                | LBS_DISABLENOSCROLL) as u32
+                                | WS_VSCROLL,
+                        ),
+                        Kind::Field => (
+                            w!("EDIT"),
+                            (ES_AUTOHSCROLL
+                                | if matches!(id, PORT | DAYS) {
+                                    ES_NUMBER
+                                } else {
+                                    0
+                                }) as u32,
+                        ),
+                        Kind::Read => (
+                            w!("EDIT"),
+                            (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_VSCROLL,
+                        ),
+                        Kind::Code => (
+                            w!("EDIT"),
+                            (ES_MULTILINE
+                                | ES_AUTOVSCROLL
+                                | ES_AUTOHSCROLL
+                                | ES_WANTRETURN
+                                | ES_NOHIDESEL) as u32
+                                | WS_VSCROLL
+                                | WS_HSCROLL,
+                        ),
+                    };
+                    hwnd = CreateWindowExW(
+                        0,
+                        class,
+                        null(),
+                        WS_CHILD | WS_TABSTOP | style,
+                        b.left,
+                        b.top,
+                        b.right - b.left,
+                        b.bottom - b.top,
+                        self.hwnd,
+                        id as usize as HMENU,
+                        GetModuleHandleW(null()),
+                        null(),
+                    );
+                    if hwnd.is_null() {
+                        continue;
+                    }
+                    if matches!(ctrl.kind, Kind::List | Kind::Code | Kind::Read) {
+                        scroll::attach(hwnd, id);
+                    }
+                    if matches!(ctrl.kind, Kind::Code | Kind::Read | Kind::Field) {
+                        let limit = match id {
+                            PORT => 5,
+                            DAYS => 3,
+                            CODE | PORT_DETAIL | LOG_DETAIL => 32 * 1024 * 1024,
+                            _ => 32767,
+                        };
+                        self.send(id, EM_LIMITTEXT, limit, 0);
+                        self.send(
+                            id,
+                            EM_SETMARGINS,
+                            (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize,
+                            0,
+                        );
+                    }
+                    if id == PORT {
+                        self.set(PORT, "80");
+                    }
+                }
+                if matches!(ctrl.kind, Kind::Button(_)) {
+                    let label = ctrl
+                        .text
+                        .split_once('|')
+                        .map(|(_, s)| s)
+                        .unwrap_or(&ctrl.text);
+                    let accessible = if !label.is_empty() {
+                        label
+                    } else {
+                        match id {
+                            HOME => "运行与端口",
+                            CONFIG => "配置管理",
+                            LOGS => "操作日志",
+                            PREFS => "设置",
+                            TRAY => "收至托盘",
+                            READ_LOGS | REFRESH => "刷新",
+                            EXTERNAL => "打开配置文件",
+                            _ => "展开导航",
+                        }
+                    };
+                    if self.get(id) != accessible {
+                        SetWindowTextW(hwnd, wide(accessible).as_ptr());
+                    }
+                }
+                let font = paint::font(matches!(ctrl.kind, Kind::Code) || id == LOG_DETAIL);
+                if self.send(id, WM_GETFONT, 0, 0) != font as isize {
+                    self.send(id, WM_SETFONT, font as usize, 0);
+                }
+                if matches!(ctrl.kind, Kind::List) {
+                    self.send(id, LB_SETITEMHEIGHT, 0, (62 * dpi / 96) as isize);
+                }
+                let (width, height) = scroll::window_size(hwnd, &ctrl, dpi);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    b.left,
+                    b.top,
+                    width,
+                    height,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                InvalidateRect(hwnd, null(), 0);
+            }
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+    }
+}
+
+// Owner drawing reads a separate immutable view, including during synchronous child notifications.
+unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_PAINT => {
+                paint::paint(hwnd);
+                return 0;
+            }
+            WM_ERASEBKGND => return 1,
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CANCELMODE | WM_CAPTURECHANGED
+            | WM_MOUSELEAVE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                if scroll::input(hwnd, msg, wp, lp) {
+                    return 0;
+                }
+            }
+            WM_DRAWITEM if lp != 0 => {
+                paint::draw(&*(lp as *const DRAWITEMSTRUCT));
+                return 1;
+            }
+            WM_MEASUREITEM if lp != 0 => {
+                (*(lp as *mut MEASUREITEMSTRUCT)).itemHeight = 62;
+                return 1;
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC => {
+                return paint::color(wp as HDC);
+            }
+            WM_GETMINMAXINFO if lp != 0 => {
+                let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+                (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT {
+                    x: 900 * dpi / 96,
+                    y: 620 * dpi / 96,
+                };
+                return 0;
+            }
+            WM_DPICHANGED => {
+                let r = *(lp as *const RECT);
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                return 0;
+            }
+            WM_DESTROY => {
+                tray::icon(hwnd, NIM_DELETE);
+                PostQuitMessage(0);
+                return 0;
+            }
+            SHOW_APP => {
+                show(hwnd);
+                return 0;
+            }
+            tray::MENU_READY => {
+                show_tray_menu(hwnd);
+                return 0;
+            }
+            WM_TIMER if wp == tray::MENU_TIMER => {
+                show_tray_menu(hwnd);
+                return 0;
+            }
+            _ => {}
+        }
+        if msg != 0 && RESTART.with(|id| *id == msg) {
+            if !tray::icon(hwnd, NIM_ADD) {
+                show(hwnd);
+            }
+            return 0;
+        }
+        let handled = APP.with(|slot| {
+            let Ok(mut guard) = slot.try_borrow_mut() else {
+                return false;
+            };
+            let Some(app) = guard.as_mut() else {
+                return false;
+            };
+            match msg {
+                tray::CALLBACK => app.tray_event(wp, lp),
+                WM_SIZE if wp != SIZE_MINIMIZED as usize => app.render(),
+                WM_SETTINGCHANGE => {
+                    app.system_dark = platform::dark_mode();
+                    app.render();
+                }
+                WM_COMMAND => {
+                    let id = wp as u16;
+                    let code = (wp >> 16) as u32;
+                    if code == EN_CHANGE && id == QUERY {
+                        SetTimer(hwnd, REFILTER, 130, None);
+                    } else if code == EN_CHANGE && id == FIND {
+                        app.location = 0;
+                    } else if code == BN_CLICKED || code == LBN_SELCHANGE || code == LBN_DBLCLK {
+                        app.command(id, code);
+                    }
+                }
+                WM_TIMER if wp == REFILTER => {
+                    KillTimer(hwnd, REFILTER);
+                    if app.page == Page::Config {
+                        app.filter();
+                        app.render();
+                    }
+                }
+                WM_TIMER if wp == 1 => {
+                    if !app.busy
+                        && IsWindowVisible(hwnd) != 0
+                        && IsIconic(hwnd) == 0
+                        && !app.settings.nginx_path.is_empty()
+                    {
+                        app.submit(Job::Status);
+                    }
+                }
+                worker::READY => {
+                    app.receive();
+                    if app.tray_menu.is_some() && !app.polling {
+                        PostMessageW(hwnd, tray::MENU_READY, 0, 0);
+                    }
+                }
+                WM_CLOSE => {
+                    if app.busy || app.finishing_save {
+                        app.note("正在处理任务，请完成后退出", true);
+                    } else if app.can_leave() {
+                        DestroyWindow(hwnd);
+                    }
+                }
+                _ => return false,
+            }
+            true
+        });
+        if handled {
+            0
+        } else {
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
+    }
+}
+
+fn icon() -> HICON {
+    let mut pixels = [0u32; 32 * 32];
+    let mut mask = [0xffu8; 128];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let dx = 6usize.saturating_sub(x.min(31 - x));
+            let dy = 6usize.saturating_sub(y.min(31 - y));
+            if dx * dx + dy * dy > 38 {
+                continue;
+            }
+            let letter = (7..25).contains(&y)
+                && ((7..11).contains(&x)
+                    || (21..25).contains(&x)
+                    || x.abs_diff(9 + (y - 7) * 14 / 17) < 3);
+            pixels[y * 32 + x] = if letter { 0xffffffff } else { 0xff181818 };
+            mask[y * 4 + x / 8] &= !(0x80 >> (x % 8));
+        }
+    }
+    unsafe {
+        CreateIcon(
+            GetModuleHandleW(null()),
+            32,
+            32,
+            1,
+            32,
+            mask.as_ptr(),
+            pixels.as_ptr().cast(),
+        )
+    }
+}
+
+fn key(hwnd: HWND, msg: &MSG) -> bool {
+    unsafe {
+        let id = GetDlgCtrlID(msg.hwnd) as u16;
+        let ctrl = GetKeyState(VK_CONTROL.into()) < 0;
+        let key = msg.wParam as u16;
+        let command = match key {
+            VK_TAB => {
+                let next =
+                    GetNextDlgTabItem(hwnd, msg.hwnd, (GetKeyState(VK_SHIFT.into()) < 0) as i32);
+                SetFocus(next);
+                return true;
+            }
+            65 if ctrl
+                && matches!(
+                    id,
+                    QUERY
+                        | EXE
+                        | CONF
+                        | GROUP
+                        | CODE
+                        | FIND
+                        | PORT_DETAIL
+                        | LOG_DETAIL
+                        | PORT
+                        | DAYS
+                ) =>
+            {
+                SendMessageW(msg.hwnd, EM_SETSEL, 0, -1);
+                return true;
+            }
+            83 if ctrl => SAVE,
+            VK_ESCAPE => BACK,
+            VK_RETURN if id == PORT => INSPECT,
+            VK_RETURN if id == FIND => LOCATE,
+            VK_RETURN if id == SERVERS => SHOW,
+            VK_RETURN if id == CODE => return false,
+            VK_RETURN => {
+                SendMessageW(msg.hwnd, BM_CLICK, 0, 0);
+                return true;
+            }
+            _ => return false,
+        };
+        PostMessageW(hwnd, WM_COMMAND, command as usize, 0);
+    }
+    true
+}
+
+pub(super) fn run() -> Result<()> {
+    let _graphics = surface::Session::start()?;
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let Some(_mutex) = platform::single_instance()? else {
+            let other = FindWindowW(CLASS, null());
+            if !other.is_null() {
+                PostMessageW(other, SHOW_APP, 0, 0);
+            }
+            return Ok(());
+        };
+        let instance = GetModuleHandleW(null());
+        let logo = icon();
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            hIcon: logo,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let dpi = GetDpiForSystem() as i32;
+        let width = (1100 * dpi / 96).min(GetSystemMetrics(SM_CXSCREEN));
+        let height = (692 * dpi / 96).min(GetSystemMetrics(SM_CYSCREEN) - 48 * dpi / 96);
+        let hwnd = CreateWindowExW(
+            0,
+            CLASS,
+            w!("Nginx Tool"),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
+            (GetSystemMetrics(SM_CYSCREEN) - height) / 2,
+            width,
+            height,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if hwnd.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, logo as isize);
+        let mut app = App::new(hwnd)?;
+        app.submit(Job::Init);
+        APP.with_borrow_mut(|slot| *slot = Some(app));
+        SetTimer(hwnd, 1, 4000, None);
+        if !tray::icon(hwnd, NIM_ADD) || !std::env::args_os().any(|arg| arg == platform::TRAY_ARG) {
+            show(hwnd);
+        }
+        let mut msg = MSG::default();
+        loop {
+            let rc = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if rc < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if rc == 0 {
+                break;
+            }
+            if msg.message == WM_KEYDOWN && key(hwnd, &msg) {
+                continue;
+            }
+            if msg.message == WM_MOUSEMOVE {
+                let id = GetDlgCtrlID(msg.hwnd) as u16;
+                paint::hover(
+                    if msg.hwnd == hwnd
+                        || matches!(
+                            id,
+                            PORT | PORTS
+                                | PORT_DETAIL
+                                | CODE
+                                | GROUP
+                                | FIND
+                                | SERVERS
+                                | QUERY
+                                | EXE
+                                | CONF
+                                | DAYS
+                                | LOG_DETAIL
+                                | LOG_LIST
+                        )
+                    {
+                        null_mut()
+                    } else {
+                        msg.hwnd
+                    },
+                );
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        APP.with_borrow_mut(|slot| *slot = None);
+        DestroyIcon(logo);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn hidden_window_navigation() -> Result<()> {
+    let _graphics = surface::Session::start()?;
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(procedure),
+            hInstance: instance,
+            lpszClassName: w!("NginxTool.NativeTest"),
+            ..Default::default()
+        };
+        assert_ne!(RegisterClassW(&class), 0);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class.lpszClassName,
+            w!("Nginx Tool test"),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            -32000,
+            -32000,
+            1100,
+            692,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        assert!(!hwnd.is_null());
+        let mut app = App::new(hwnd)?;
+        app.system_dark = false;
+        app.admin = false;
+        app.settings.nginx_path = r"C:\nginx\nginx.exe".into();
+        app.settings.config_path = r"C:\nginx\conf\nginx.conf".into();
+        app.status = Ok(2);
+        app.render();
+        app.port_rows();
+        assert_eq!(app.get(PORT), "80");
+        paint::snapshot(&app, "home");
+        app.port = 80;
+        app.owners.push(Owner {
+            pid: 1028,
+            path: r"C:\nginx\nginx.exe".into(),
+            since: None,
+            addresses: vec!["TCP LISTEN   0.0.0.0:80".into()],
+        });
+        app.render();
+        app.port_rows();
+        assert!(app.get(PORT_DETAIL).contains("1028"));
+        paint::snapshot(&app, "ports");
+        app.navigate(Page::Settings);
+        assert_eq!(app.get(EXE), app.settings.nginx_path);
+        app.action(DARK, 0)?;
+        paint::snapshot(&app, "settings");
+        app.action(CUSTOM_DAYS, 0)?;
+        assert_eq!(app.get(DAYS), "30");
+        app.action(WEEK, 0)?;
+        assert_eq!(app.draft.log_retention_days, 7);
+        assert!(!app.visible.contains(&DAYS));
+        app.page = Page::Config;
+        app.doc=Some(Arc::new(config::Document::parse("events {}\nhttp {\n    server {\n        # 本地开发\n        listen 8080;\n        server_name dev.local;\n\n        location /api {\n            proxy_pass http://127.0.0.1:3000;\n        }\n    }\n    server { listen 80; server_name localhost; }\n}".into())?));
+        app.render();
+        app.filter();
+        app.render();
+        assert_eq!(app.send(SERVERS, LB_GETCOUNT, 0, 0), 2);
+        paint::snapshot(&app, "config");
+        app.mode = 1;
+        app.set(QUERY, "80");
+        app.filter();
+        assert_eq!(app.selected_index(), Some(1));
+        app.action(RESET, 0)?;
+        app.editor(EDIT)?;
+        assert_eq!(app.get(GROUP), "本地开发");
+        assert!(app.get(CODE).contains("proxy_pass"));
+        paint::snapshot(&app, "editor");
+        app.page = Page::Logs;
+        app.logs
+            .push(Arc::new(Entry::new("成功", "校验通过", None)));
+        app.render();
+        app.log_rows();
+        assert!(!app.visible.contains(&LOG_DETAIL));
+        let original = app.doc.as_ref().unwrap();
+        let updated = Document::parse(original.source.replace("127.0.0.1:3000", "127.0.0.1:3001"))?;
+        let change =
+            crate::history::Change::between(&app.settings.config_path, original, &updated, Some(0));
+        app.logs
+            .insert(0, Arc::new(Entry::new("成功", "更新 Server", Some(change))));
+        app.log_rows();
+        app.action(LOCATION_DIFF, 0)?;
+        assert!(app.get(LOG_DETAIL).contains("127.0.0.1:3001"));
+        paint::snapshot(&app, "logs");
+        scroll::tests::exercise(&mut app)?;
+        for page in [
+            Page::Home,
+            Page::Config,
+            Page::Settings,
+            Page::Logs,
+            Page::Editor,
+        ] {
+            app.page = page;
+            for (width, height, dpi) in [(884, 581, 96), (995, 620, 144), (1200, 720, 192)] {
+                let view = app.view(width, height, dpi);
+                for (i, ctrl) in view.controls.iter().enumerate() {
+                    let b = ctrl.area;
+                    assert!(
+                        b.left >= 0
+                            && b.top >= 0
+                            && b.right <= width * dpi / 96 + 1
+                            && b.bottom <= height * dpi / 96 + 1
+                    );
+                    for other in &view.controls[..i] {
+                        let a = other.area;
+                        assert!(
+                            a.right <= b.left
+                                || a.left >= b.right
+                                || a.bottom <= b.top
+                                || a.top >= b.bottom,
+                            "overlap {} {}",
+                            ctrl.id,
+                            other.id
+                        );
+                    }
+                }
+            }
+        }
+        tray::exercise(&mut app)?;
+        DestroyWindow(hwnd);
+        UnregisterClassW(class.lpszClassName, instance);
+    }
+    Ok(())
+}

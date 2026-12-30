@@ -1,0 +1,17 @@
+/target/
+/dist/
+.branch/
+.branches/
+.agents/tmp/
+*.log
+*.bak
+*.tmp
+nginx.conf
+settings.json
+logs.json
+*.key
+*.pem
+.env
+.vs/
+.idea/
+Thumbs.db
