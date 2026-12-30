@@ -15,7 +15,7 @@ pub struct WindowPrefs {
     // Only the current user's Run key can enable login startup.
     #[serde(skip)]
     pub startup: bool,
-    pub silent: bool,
+    pub run_as_admin: bool,
     pub close_to_tray: bool,
 }
 
@@ -23,18 +23,8 @@ impl Default for WindowPrefs {
     fn default() -> Self {
         Self {
             startup: false,
-            silent: false,
+            run_as_admin: true,
             close_to_tray: true,
-        }
-    }
-}
-
-impl WindowPrefs {
-    fn sync_login(&mut self, command: Option<&str>) {
-        self.startup = command.is_some();
-        // The first release only stored the silent preference in the Run command.
-        if command.is_some_and(|s| s.trim_end().ends_with(" --tray")) {
-            self.silent = true;
         }
     }
 }
@@ -95,9 +85,7 @@ impl Settings {
             _ => read_json(&path)?,
         };
         settings.log_retention_days = settings.log_retention_days.clamp(1, 365);
-        settings
-            .window
-            .sync_login(platform::startup_value()?.as_deref());
+        settings.window.startup = platform::startup_value()?.is_some();
         Ok(settings)
     }
 
@@ -111,7 +99,7 @@ impl Settings {
         let next = self
             .window
             .startup
-            .then(|| platform::startup_command(self.window.silent))
+            .then(platform::startup_command)
             .transpose()?;
         if prev != next {
             platform::set_startup(next.as_deref()).context("更新登录启动项失败")?;
@@ -234,12 +222,21 @@ mod tests {
         assert_eq!(settings.log_retention_days, 30);
         assert!(settings.auto_reload_after_save);
         assert_eq!(settings.window, WindowPrefs::default());
-        let mut prefs = settings.window;
-        prefs.sync_login(Some(r#""C:\Tools\nginx-tool.exe" --tray"#));
-        assert!(prefs.startup && prefs.silent && prefs.close_to_tray);
-        prefs.close_to_tray = false;
-        let restored: WindowPrefs = serde_json::from_str(&serde_json::to_string(&prefs)?)?;
-        assert!(!restored.startup && restored.silent && !restored.close_to_tray);
+        for silent in [true, false] {
+            let mut prefs: WindowPrefs = serde_json::from_value(serde_json::json!({
+                "silent": silent, "closeToTray": false, "startup": true
+            }))?;
+            assert!(prefs.run_as_admin && !prefs.startup && !prefs.close_to_tray);
+            prefs.run_as_admin = false;
+            prefs.startup = true;
+            let json = serde_json::to_value(prefs)?;
+            assert_eq!(
+                json,
+                serde_json::json!({"runAsAdmin":false, "closeToTray":false})
+            );
+            let restored: WindowPrefs = serde_json::from_value(json)?;
+            assert!(!restored.startup && !restored.run_as_admin && !restored.close_to_tray);
+        }
         Ok(())
     }
     #[test]

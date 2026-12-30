@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 pub const READY: u32 = WM_APP + 1;
 pub enum Job {
-    Init,
+    Init(Result<Settings>),
     Settings(Settings),
     Window(WindowPrefs),
     Status,
@@ -82,7 +82,7 @@ pub fn start(window: isize) -> Result<Worker> {
                 );
                 let refresh = matches!(
                     job,
-                    Job::Init | Job::Settings(_) | Job::Process(_) | Job::Release(..)
+                    Job::Init(_) | Job::Settings(_) | Job::Process(_) | Job::Release(..)
                 );
                 let mut logs_ok = true;
                 let added = std::cell::Cell::new(false);
@@ -98,9 +98,8 @@ pub fn start(window: isize) -> Result<Worker> {
                 };
                 let result = (|| -> Result<String> {
                     match job {
-                        Job::Init => {
-                            settings = Settings::load()?;
-                            send(Event::Settings(settings.clone()));
+                        Job::Init(initial) => {
+                            settings = initial?;
                             let mut entries: Vec<Entry> =
                                 storage::read_json(&storage::data("logs.json")?)?;
                             if !entries.is_empty() {
@@ -115,12 +114,17 @@ pub fn start(window: isize) -> Result<Worker> {
                             Ok("设置已保存".into())
                         }
                         Job::Window(window) => {
+                            let change_admin = settings.window.run_as_admin != window.run_as_admin;
                             let mut next = settings.clone();
                             next.window = window;
                             next.save()?;
                             settings = next;
                             send(Event::Window(window));
-                            Ok("启动与窗口设置已更新".into())
+                            Ok(if change_admin {
+                                "管理员启动设置将在下次启动时生效".into()
+                            } else {
+                                "启动与窗口设置已更新".into()
+                            })
                         }
                         Job::Status => {
                             send(status(&settings));

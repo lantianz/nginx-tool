@@ -71,6 +71,10 @@ fn popup(hwnd: HWND, x: i32, y: i32, labels: &[&str]) -> Option<usize> {
 
 pub(super) fn show(hwnd: HWND) {
     unsafe {
+        if cfg!(test) {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            return;
+        }
         ShowWindow(
             hwnd,
             if IsIconic(hwnd) != 0 {
@@ -115,16 +119,6 @@ fn show_tray_menu(hwnd: HWND) {
 }
 
 impl App {
-    pub(super) fn finish_launch(&mut self, failed: bool) {
-        if std::mem::take(&mut self.launching)
-            && (failed
-                || (!self.settings.window.silent
-                    && !std::env::args_os().any(|arg| arg == platform::TRAY_ARG)))
-        {
-            unsafe { PostMessageW(self.hwnd, SHOW_APP, 0, 0) };
-        }
-    }
-
     pub(super) fn control(&self, id: u16) -> HWND {
         unsafe { GetDlgItem(self.hwnd, id.into()) }
     }
@@ -577,17 +571,51 @@ fn key(hwnd: HWND, msg: &MSG) -> bool {
     true
 }
 
+fn relaunch(
+    enabled: bool,
+    admin: bool,
+    handoff: bool,
+    request: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    if !enabled || admin || handoff {
+        return Ok(false);
+    }
+    match request() {
+        Ok(()) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(ERROR_CANCELLED as i32) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 pub(super) fn run() -> Result<()> {
-    let _graphics = surface::Session::start()?;
-    unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let Some(_mutex) = platform::single_instance()? else {
+    let handoff = std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == platform::HANDOFF);
+    let Some(_mutex) = platform::single_instance(handoff)? else {
+        unsafe {
             let other = FindWindowW(CLASS, null());
             if !other.is_null() {
                 PostMessageW(other, SHOW_APP, 0, 0);
             }
-            return Ok(());
-        };
+        }
+        return Ok(());
+    };
+    // Resolve UAC before creating the window, tray icon, renderer or worker.
+    let initial = Settings::load();
+    let enabled = initial.as_ref().is_ok_and(|s| s.window.run_as_admin);
+    let warning = match relaunch(
+        enabled,
+        platform::is_admin(),
+        handoff,
+        platform::request_admin,
+    ) {
+        Ok(true) => return Ok(()),
+        Ok(false) => None,
+        Err(e) => Some(format!("无法申请管理员权限，已按普通权限启动\n{e}")),
+    };
+    let _graphics = surface::Session::start()?;
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(null());
         let logo = icon();
         let class = WNDCLASSW {
@@ -623,14 +651,26 @@ pub(super) fn run() -> Result<()> {
         }
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, logo as isize);
         let mut app = App::new(hwnd)?;
-        app.launching = tray::icon(hwnd, NIM_ADD);
-        app.submit(Job::Init);
-        let show_now = !app.launching || !app.busy;
+        if app.admin {
+            // Explorer and a second launch can run at medium integrity. These
+            // messages only restore the window/icon or open the native menu.
+            for message in [SHOW_APP, tray::CALLBACK, RESTART.with(|id| *id)] {
+                if message != 0 {
+                    ChangeWindowMessageFilterEx(hwnd, message, MSGFLT_ALLOW, null_mut());
+                }
+            }
+        }
+        if let Ok(settings) = &initial {
+            app.settings = settings.clone();
+        }
+        if let Some(warning) = warning {
+            app.notice = warning;
+        }
+        tray::icon(hwnd, NIM_ADD);
+        app.submit(Job::Init(initial));
         APP.with_borrow_mut(|slot| *slot = Some(app));
         SetTimer(hwnd, 1, 4000, None);
-        if show_now {
-            show(hwnd);
-        }
+        show(hwnd);
         let mut msg = MSG::default();
         loop {
             let rc = GetMessageW(&mut msg, null_mut(), 0, 0);
@@ -661,6 +701,26 @@ pub(super) fn run() -> Result<()> {
         APP.with_borrow_mut(|slot| *slot = None);
         DestroyIcon(logo);
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn elevation_prompts_once_and_falls_back_on_cancel() -> Result<()> {
+    for (enabled, admin, handoff) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+        (true, true, true),
+    ] {
+        assert!(!relaunch(enabled, admin, handoff, || panic!(
+            "unexpected UAC"
+        ))?);
+    }
+    assert!(relaunch(true, false, false, || Ok(()))?);
+    let cancel = || Err(std::io::Error::from_raw_os_error(ERROR_CANCELLED as i32));
+    assert!(!relaunch(true, false, false, cancel)?);
+    assert!(relaunch(true, false, false, || Err(std::io::Error::other("denied"))).is_err());
     Ok(())
 }
 
@@ -816,19 +876,7 @@ fn hidden_window_navigation() -> Result<()> {
             }
         }
         tray::exercise(&mut app)?;
-        // Silent launch posts no SHOW_APP, but a failure must leave a way into the app.
-        let posted_show =
-            || PeekMessageW(&mut MSG::default(), hwnd, SHOW_APP, SHOW_APP, PM_REMOVE) != 0;
-        app.launching = true;
-        app.finish_launch(false);
-        assert!(!posted_show());
-        app.launching = true;
-        app.finish_launch(true);
-        assert!(posted_show());
         app.settings.window = WindowPrefs::default();
-        app.launching = true;
-        app.finish_launch(false);
-        assert!(posted_show());
 
         // Drive the real window procedure, with only shell registration stubbed out.
         app.navigate(Page::Settings);
@@ -837,7 +885,8 @@ fn hidden_window_navigation() -> Result<()> {
         SendMessageW(hwnd, WM_CLOSE, 0, 0);
         assert_ne!(IsWindow(hwnd), 0);
         assert_eq!(IsWindowVisible(hwnd), 0);
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SendMessageW(hwnd, SHOW_APP, 0, 0);
+        assert_ne!(IsWindowVisible(hwnd), 0);
         APP.with_borrow_mut(|slot| {
             let app = slot.as_mut().unwrap();
             assert_eq!(app.get(CONF), "unsaved.conf");

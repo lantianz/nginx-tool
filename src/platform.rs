@@ -1,6 +1,7 @@
 use anyhow::{Result, ensure};
 use std::{
     io,
+    os::windows::ffi::OsStrExt,
     path::PathBuf,
     ptr::{null, null_mut},
 };
@@ -9,13 +10,18 @@ use windows_sys::{
         Foundation::*,
         Globalization::MultiByteToWideChar,
         Storage::FileSystem::FileTimeToLocalFileTime,
-        System::{Registry::*, Threading::*, Time::FileTimeToSystemTime},
+        System::{Com::*, Registry::*, Threading::*, Time::FileTimeToSystemTime},
+        UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
     },
     core::w,
 };
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
+}
+
+pub fn is_admin() -> bool {
+    unsafe { IsUserAnAdmin() != 0 }
 }
 
 pub struct Handle(pub HANDLE);
@@ -107,7 +113,7 @@ pub fn decode(bytes: &[u8]) -> String {
 
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const ITEM: *const u16 = w!("NginxTool");
-pub const TRAY_ARG: &str = "--tray";
+pub const HANDOFF: &str = "--elevated";
 
 pub fn startup_value() -> io::Result<Option<String>> {
     let mut buf = [0u16; 1024];
@@ -131,16 +137,12 @@ pub fn startup_value() -> io::Result<Option<String>> {
     }
 }
 
-pub fn startup_command(silent: bool) -> Result<String> {
-    startup_command_for(&std::env::current_exe()?, silent)
+pub fn startup_command() -> Result<String> {
+    startup_command_for(&std::env::current_exe()?)
 }
 
-fn startup_command_for(exe: &std::path::Path, silent: bool) -> Result<String> {
-    let mut cmd = format!("\"{}\"", exe.display());
-    if silent {
-        cmd.push(' ');
-        cmd.push_str(TRAY_ARG);
-    }
+fn startup_command_for(exe: &std::path::Path) -> Result<String> {
+    let cmd = format!("\"{}\"", exe.display());
     ensure!(
         cmd.encode_utf16().count() < 260,
         "启动路径过长，请缩短程序路径"
@@ -150,18 +152,14 @@ fn startup_command_for(exe: &std::path::Path, silent: bool) -> Result<String> {
 
 #[cfg(test)]
 #[test]
-fn startup_quotes_the_tool_and_respects_silent_mode() {
+fn startup_quotes_only_the_tool_path() {
     use std::path::Path;
     let exe = Path::new(r"C:\工具 目录\nginx-tool.exe");
     assert_eq!(
-        startup_command_for(exe, true).unwrap(),
-        r#""C:\工具 目录\nginx-tool.exe" --tray"#
-    );
-    assert_eq!(
-        startup_command_for(exe, false).unwrap(),
+        startup_command_for(exe).unwrap(),
         r#""C:\工具 目录\nginx-tool.exe""#
     );
-    assert!(startup_command_for(Path::new(&"界".repeat(260)), true).is_err());
+    assert!(startup_command_for(Path::new(&"界".repeat(260))).is_err());
 }
 
 pub fn set_startup(value: Option<&str>) -> io::Result<()> {
@@ -204,10 +202,97 @@ pub fn dark_mode() -> bool {
     light == 0
 }
 
-pub fn single_instance() -> Result<Option<Handle>> {
-    let handle = unsafe { CreateMutexW(null(), 0, w!("Local\\lantianz.nginx-tool.main")) };
+// Invoke only the current executable. The marker prevents a second prompt, it
+// never grants permissions or substitutes for checking the actual token.
+pub fn request_admin() -> io::Result<()> {
+    let path: Vec<u16> = std::env::current_exe()?
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let args = wide(HANDOFF);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("runas"),
+        lpFile: path.as_ptr(),
+        lpParameters: args.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    unsafe {
+        let hr = CoInitializeEx(
+            null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        if hr < 0 {
+            return Err(io::Error::other(format!("COM 初始化失败 ({hr:#x})")));
+        }
+        let result = if ShellExecuteExW(&mut info) == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        CoUninitialize();
+        result
+    }
+}
+
+pub struct Instance {
+    mutex: Handle,
+}
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe { ReleaseMutex(self.mutex.0) };
+    }
+}
+
+pub fn single_instance(handoff: bool) -> Result<Option<Instance>> {
+    acquire("Local\\lantianz.nginx-tool.main", handoff)
+}
+
+fn acquire(name: &str, handoff: bool) -> Result<Option<Instance>> {
+    let handle = unsafe { CreateMutexW(null(), 1, wide(name).as_ptr()) };
     let err = unsafe { GetLastError() };
+    // A normal second launch may not have MUTEX_ALL_ACCESS to the administrator's lock.
+    if handle.is_null() && err == ERROR_ACCESS_DENIED && !handoff {
+        return Ok(None);
+    }
     ensure!(!handle.is_null(), "无法建立单实例锁 ({err})");
     let handle = Handle(handle);
-    Ok((err != ERROR_ALREADY_EXISTS).then_some(handle))
+    if err == ERROR_ALREADY_EXISTS {
+        if !handoff {
+            return Ok(None);
+        }
+        // Only the UAC child may wait for the launcher to drop its lock.
+        match unsafe { WaitForSingleObject(handle.0, 5000) } {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => {}
+            WAIT_TIMEOUT => return Ok(None),
+            _ => return Err(io::Error::last_os_error().into()),
+        }
+    }
+    Ok(Some(Instance { mutex: handle }))
+}
+
+#[cfg(test)]
+#[test]
+fn startup_lock_rejects_duplicates_and_allows_handoff() -> Result<()> {
+    let name = format!("Local\\nginx-tool-test-{}", std::process::id());
+    let launcher = acquire(&name, false)?.unwrap();
+    assert!(acquire(&name, false)?.is_none());
+    // Keep the object alive so the child must acquire the original mutex even
+    // if the launcher exits before the scheduler runs the second thread.
+    let keep_alive = Handle(unsafe { CreateMutexW(null(), 0, wide(&name).as_ptr()) });
+    assert!(!keep_alive.0.is_null());
+    std::thread::scope(|scope| {
+        let child = scope.spawn(|| {
+            let _instance = acquire(&name, true).unwrap().unwrap();
+            assert!(acquire(&name, false).unwrap().is_none());
+        });
+        drop(launcher);
+        child.join().unwrap();
+    });
+    drop(keep_alive);
+    assert!(acquire(&name, false)?.is_some());
+    Ok(())
 }

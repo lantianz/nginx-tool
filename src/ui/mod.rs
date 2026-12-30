@@ -61,7 +61,6 @@ struct App {
     tray_menu: Option<POINT>,
     tray_job: Option<u16>,
     window_pending: Option<WindowPrefs>,
-    launching: bool,
     admin: bool,
     system_dark: bool,
     dark: Option<bool>,
@@ -105,8 +104,7 @@ impl App {
             tray_menu: None,
             tray_job: None,
             window_pending: None,
-            launching: false,
-            admin: unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 },
+            admin: platform::is_admin(),
             system_dark: platform::dark_mode(),
             dark: None,
             notice: "就绪".into(),
@@ -193,7 +191,7 @@ impl App {
             Job::Load => "正在读取配置…",
             Job::Logs => "正在读取日志…",
             Job::Inspect(_) | Job::Detail(_) => "正在查询进程信息…",
-            Job::Init => "正在加载偏好设置…",
+            Job::Init(_) => "正在加载偏好设置…",
             Job::Settings(_) => "正在保存设置…",
             Job::Window(_) => "",
             _ => "正在处理…",
@@ -230,10 +228,6 @@ impl App {
                     }
                     self.settings = next;
                     self.draft = self.settings.clone();
-                    if self.launching {
-                        self.render();
-                        self.finish_launch(false);
-                    }
                     if self.page == Page::Settings {
                         self.fill_settings();
                     }
@@ -329,7 +323,6 @@ impl App {
                     }
                 }
                 Event::Done(result) => {
-                    self.finish_launch(result.is_err());
                     let post_save = std::mem::take(&mut self.finishing_save);
                     if !post_save {
                         self.window_pending = None;
@@ -786,11 +779,11 @@ impl App {
             }
             EXTERNAL => self.submit(Job::OpenConfig(self.get(CONF))),
             ABOUT => self.submit(Job::About),
-            LOGIN | SILENT | CLOSE_TRAY => {
+            LOGIN | ADMIN_START | CLOSE_TRAY => {
                 let mut prefs = self.settings.window;
                 match id {
                     LOGIN => prefs.startup = !prefs.startup,
-                    SILENT => prefs.silent = !prefs.silent,
+                    ADMIN_START => prefs.run_as_admin = !prefs.run_as_admin,
                     _ => prefs.close_to_tray = !prefs.close_to_tray,
                 }
                 self.window_pending = Some(prefs);

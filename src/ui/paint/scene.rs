@@ -623,7 +623,12 @@ fn switch_animates_then_stops_requesting_frames() {
     use std::time::{Duration, Instant};
     let view = |on| {
         let mut v = View::new(96, false);
-        v.button(SILENT, [0, 0, 52, 36], "静默启动", Tone::Switch(on));
+        v.button(
+            ADMIN_START,
+            [0, 0, 52, 36],
+            "以管理员身份启动",
+            Tone::Switch(on),
+        );
         v.button(LOGIN, [0, 40, 52, 36], "开机自启", Tone::Switch(false));
         Rc::new(v)
     };
@@ -638,7 +643,7 @@ fn switch_animates_then_stops_requesting_frames() {
     let off = frame.target.snapshot().pixels.clone();
     frame.scene.view = view(true);
     assert!(draw(&mut frame, 16));
-    assert_eq!(frame.scene.moving, [SILENT]);
+    assert_eq!(frame.scene.moving, [ADMIN_START]);
     let middle = frame.target.snapshot().pixels.clone();
     for i in 2..=12 {
         draw(&mut frame, i * 16);

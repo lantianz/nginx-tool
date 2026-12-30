@@ -8,7 +8,7 @@ pub(super) mod id {
     pub const LOGS: u16 = 102;
     pub const PREFS: u16 = 103;
     pub const COLLAPSE: u16 = 104;
-    pub const SILENT: u16 = 105;
+    pub const ADMIN_START: u16 = 105;
     pub const HINT: u16 = 106;
     pub const REFRESH: u16 = 107;
     pub const START: u16 = 108;
@@ -574,7 +574,7 @@ impl App {
             (3, "日志保留", Icon::History),
             (4, "保存后重载", Icon::Refresh),
             (5, "开机自启", Icon::Power),
-            (6, "静默启动", Icon::BellOff),
+            (6, "以管理员身份启动", Icon::ShieldCheck),
             (7, "关闭时最小化到托盘", Icon::PanelBottomCollapsed),
         ] {
             let top = rows(i);
@@ -636,7 +636,7 @@ impl App {
         let prefs = self.window_prefs();
         for (row, id, label, on) in [
             (5, LOGIN, "开机自启", prefs.startup),
-            (6, SILENT, "静默启动", prefs.silent),
+            (6, ADMIN_START, "以管理员身份启动", prefs.run_as_admin),
             (7, CLOSE_TRAY, "关闭时最小化到托盘", prefs.close_to_tray),
         ] {
             v.button(id, [end - 52, rows(row), 52, 36], label, Switch(on));

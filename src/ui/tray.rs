@@ -298,11 +298,16 @@ pub(super) fn exercise(app: &mut App) -> Result<()> {
     events.send(Event::Done(Err("模拟写入失败".into())))?;
     app.receive();
     assert!(app.error && app.settings.window.startup && app.draft.window.startup);
-    for (id, success) in [(SILENT, true), (CLOSE_TRAY, false), (CLOSE_TRAY, true)] {
+    for (id, success) in [
+        (ADMIN_START, false),
+        (ADMIN_START, true),
+        (CLOSE_TRAY, false),
+        (CLOSE_TRAY, true),
+    ] {
         let saved = app.settings.window;
         let mut requested = saved;
         match id {
-            SILENT => requested.silent = !saved.silent,
+            ADMIN_START => requested.run_as_admin = !saved.run_as_admin,
             _ => requested.close_to_tray = !saved.close_to_tray,
         }
         app.action(id, BN_CLICKED)?;
