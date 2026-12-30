@@ -1,6 +1,5 @@
 //! Window and control lifetime is confined to the message thread.
 use super::*;
-use layout::id::*;
 use paint::Kind;
 use windows_sys::Win32::{
     Graphics::Dwm::*,
