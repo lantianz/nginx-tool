@@ -9,24 +9,10 @@ const CLASS: *const u16 = w!("Lantianz.NginxTool");
 pub(super) const SHOW_APP: u32 = WM_APP + 3;
 const EXIT_APP: u32 = WM_APP + 5;
 const REFILTER: usize = 2;
+const EXIT_TIMER: usize = 5;
 thread_local! {
     static APP:RefCell<Option<App>>=const{RefCell::new(None)};
     static RESTART:u32=unsafe{RegisterWindowMessageW(w!("TaskbarCreated"))};
-}
-
-pub(super) fn message(hwnd: HWND, text: &str, confirm: bool) -> bool {
-    let flags = if confirm {
-        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND
-    } else {
-        MB_OK | MB_ICONINFORMATION
-    };
-    let ok = unsafe { MessageBoxW(hwnd, wide(text).as_ptr(), w!("Nginx Tool"), flags) };
-    if !hwnd.is_null() {
-        unsafe {
-            PostMessageW(hwnd, worker::READY, 0, 0);
-        }
-    }
-    ok == IDYES
 }
 
 pub(super) fn choose(hwnd: HWND, exe: bool) -> Option<String> {
@@ -308,7 +294,10 @@ impl App {
                         SetWindowTextW(hwnd, wide(&accessible).as_ptr());
                     }
                 }
-                let font = paint::font(matches!(ctrl.kind, Kind::Code) || id == LOG_DETAIL);
+                let font = paint::font(
+                    self.hwnd,
+                    matches!(ctrl.kind, Kind::Code) || id == LOG_DETAIL,
+                );
                 if self.send(id, WM_GETFONT, 0, 0) != font as isize {
                     self.send(id, WM_SETFONT, font as usize, 0);
                 }
@@ -356,7 +345,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return 1;
             }
             WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC => {
-                return paint::color(wp as HDC);
+                return paint::color(hwnd, wp as HDC);
             }
             WM_GETMINMAXINFO if lp != 0 => {
                 let dpi = GetDpiForWindow(hwnd).max(96) as i32;
@@ -391,7 +380,9 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return 0;
             }
             SHOW_APP => {
-                show(hwnd);
+                if IsWindowEnabled(hwnd) != 0 {
+                    show(hwnd);
+                }
                 return 0;
             }
             tray::MENU_READY => {
@@ -416,6 +407,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 return false;
             };
             let Some(app) = guard.as_mut() else {
+                if msg == WM_TIMER && wp == EXIT_TIMER {
+                    DestroyWindow(hwnd);
+                    return true;
+                }
                 return false;
             };
             match msg {
@@ -462,6 +457,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 WM_CLOSE if app.window_prefs().close_to_tray => {
                     if app.sync_tray(true) {
                         ShowWindow(hwnd, SW_HIDE);
+                        tray::notify(app, tray::Notice::Hidden);
                     } else {
                         app.note("系统托盘不可用，请关闭托盘设置后退出", true);
                     }
@@ -470,7 +466,17 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     if app.busy || app.finishing_save {
                         app.note("正在处理任务，请完成后退出", true);
                     } else if app.can_leave() {
-                        DestroyWindow(hwnd);
+                        // Removing the icon immediately can cancel a queued notification.
+                        // Drop the worker and stop accepting commands while Explorer displays it.
+                        if tray::notify(app, tray::Notice::Exiting)
+                            && SetTimer(hwnd, EXIT_TIMER, 800, None) != 0
+                        {
+                            ShowWindow(hwnd, SW_HIDE);
+                            EnableWindow(hwnd, 0);
+                            guard.take();
+                        } else {
+                            DestroyWindow(hwnd);
+                        }
                     }
                 }
                 _ => return false,
@@ -660,6 +666,9 @@ pub(super) fn run() -> Result<()> {
             app.notice = warning;
         }
         app.sync_tray(true);
+        if initial.is_ok() {
+            tray::notify(&app, tray::Notice::Opened);
+        }
         app.submit(Job::Init(initial));
         APP.with_borrow_mut(|slot| *slot = Some(app));
         SetTimer(hwnd, 1, 4000, None);
@@ -789,6 +798,13 @@ fn hidden_window_navigation() -> Result<()> {
         app.port_rows();
         assert_eq!(app.get(PORT), "80");
         paint::snapshot(&app, "home");
+        app.notice = "配置重载成功\n主进程 PID 2048 · 新工作进程 PID 4096".into();
+        app.action(HINT, BN_CLICKED)?;
+        assert!(!app.confirm_process(Action::Restart));
+        dialog::ACCEPT_NEXT.set(true);
+        assert!(app.confirm_process(Action::Restart));
+        assert!(app.confirm_process(Action::Test));
+        assert_ne!(IsWindowEnabled(hwnd), 0);
         app.port = 80;
         app.owners.push(Owner {
             pid: 1028,
@@ -823,6 +839,10 @@ fn hidden_window_navigation() -> Result<()> {
         resize(&mut app, 1100, 692);
         app.action(DARK, 0)?;
         paint::snapshot(&app, "settings");
+        app.notice = "配置校验失败，未执行重载\n".to_owned()
+            + &"nginx: invalid directive in nginx.conf\n".repeat(30);
+        app.action(HINT, BN_CLICKED)?;
+        assert!(!app.confirm_process(Action::Restart));
         app.action(CUSTOM_DAYS, 0)?;
         assert_eq!(app.get(DAYS), "30");
         app.action(WEEK, 0)?;
@@ -907,6 +927,14 @@ fn hidden_window_navigation() -> Result<()> {
         SendMessageW(hwnd, WM_CLOSE, 0, 0);
         assert_ne!(IsWindow(hwnd), 0);
         assert_eq!(IsWindowVisible(hwnd), 0);
+        APP.with_borrow_mut(|slot| {
+            let app = slot.as_mut().unwrap();
+            app.status = Ok(2);
+            app.tray_action(STOP);
+            assert!(!app.busy && jobs.try_recv().is_err());
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            assert_ne!(IsWindowEnabled(hwnd), 0);
+        });
         for (count, expected, samples) in [
             (Ok(2), tray::Indicator::Running, 1),
             (Ok(0), tray::Indicator::Stopped, 0),

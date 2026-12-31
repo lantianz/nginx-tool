@@ -17,6 +17,8 @@ pub struct WindowPrefs {
     pub startup: bool,
     pub run_as_admin: bool,
     pub close_to_tray: bool,
+    pub notifications: bool,
+    pub confirm_actions: bool,
 }
 
 impl Default for WindowPrefs {
@@ -25,6 +27,8 @@ impl Default for WindowPrefs {
             startup: false,
             run_as_admin: true,
             close_to_tray: true,
+            notifications: true,
+            confirm_actions: true,
         }
     }
 }
@@ -227,15 +231,20 @@ mod tests {
                 "silent": silent, "closeToTray": false, "startup": true
             }))?;
             assert!(prefs.run_as_admin && !prefs.startup && !prefs.close_to_tray);
+            assert!(prefs.notifications && prefs.confirm_actions);
             prefs.run_as_admin = false;
+            prefs.notifications = false;
+            prefs.confirm_actions = false;
             prefs.startup = true;
             let json = serde_json::to_value(prefs)?;
             assert_eq!(
                 json,
-                serde_json::json!({"runAsAdmin":false, "closeToTray":false})
+                serde_json::json!({"runAsAdmin":false, "closeToTray":false,
+                    "notifications":false, "confirmActions":false})
             );
             let restored: WindowPrefs = serde_json::from_value(json)?;
             assert!(!restored.startup && !restored.run_as_admin && !restored.close_to_tray);
+            assert!(!restored.notifications && !restored.confirm_actions);
         }
         Ok(())
     }

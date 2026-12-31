@@ -266,7 +266,32 @@ type RowText = Box<dyn Fn(usize) -> Option<String>>;
 thread_local! {
     static ROWS:RefCell<std::collections::HashMap<u16,RowText>>=RefCell::new(std::collections::HashMap::new());
     static PAINT:RefCell<Paint>=RefCell::new(Paint{view:Rc::new(View::new(96,false)),fonts:Fonts::new(96)});
+    static DIALOG:RefCell<Option<(HWND, Paint)>>=const {RefCell::new(None)};
+}
 
+pub(super) fn set_dialog(hwnd: HWND, view: Option<View>) {
+    DIALOG.with_borrow_mut(|p| {
+        *p = view.map(|view| {
+            (
+                hwnd,
+                Paint {
+                    fonts: Fonts::new(view.dpi),
+                    view: Rc::new(view),
+                },
+            )
+        });
+    });
+}
+
+fn with_paint<T>(hwnd: HWND, f: impl FnOnce(&Paint) -> T) -> T {
+    DIALOG.with_borrow(|slot| match slot {
+        Some((dialog, paint)) if *dialog == hwnd => f(paint),
+        _ => PAINT.with_borrow(f),
+    })
+}
+
+pub(super) fn view_for<T>(hwnd: HWND, f: impl FnOnce(&View) -> T) -> T {
+    with_paint(hwnd, |p| f(&p.view))
 }
 
 pub(super) fn set_rows(id: u16, rows: RowText) {
@@ -537,12 +562,14 @@ pub(super) fn with_view<T>(f: impl FnOnce(&View) -> T) -> T {
     PAINT.with_borrow(|p| f(&p.view))
 }
 
-pub(super) fn font(code: bool) -> HFONT {
-    PAINT.with_borrow(|p| p.fonts.0[if code { Face::Code } else { Face::Body } as usize])
+pub(super) fn font(hwnd: HWND, code: bool) -> HFONT {
+    with_paint(hwnd, |p| {
+        p.fonts.0[if code { Face::Code } else { Face::Body } as usize]
+    })
 }
 
-pub(super) fn color(dc: HDC) -> LRESULT {
-    PAINT.with_borrow(|p| unsafe {
+pub(super) fn color(hwnd: HWND, dc: HDC) -> LRESULT {
+    with_paint(hwnd, |p| unsafe {
         SetTextColor(dc, rgb(p.view.colors.ink));
         SetBkColor(dc, rgb(p.view.colors.card));
         SetDCBrushColor(dc, rgb(p.view.colors.card));
@@ -551,7 +578,7 @@ pub(super) fn color(dc: HDC) -> LRESULT {
 }
 
 pub(super) fn draw(d: &DRAWITEMSTRUCT) {
-    PAINT.with_borrow(|p| p.item(d));
+    with_paint(unsafe { GetParent(d.hwndItem) }, |p| p.item(d));
 }
 
 pub(super) fn paint(hwnd: HWND) {
@@ -564,7 +591,7 @@ pub(super) fn paint(hwnd: HWND) {
             let memory = CreateCompatibleDC(dc);
             let bitmap = CreateCompatibleBitmap(dc, width, height);
             let render = |target| {
-                PAINT.with_borrow(|p| {
+                with_paint(hwnd, |p| {
                     p.background(hwnd, target, r);
                     scroll::draw(hwnd, target, &p.view);
                 });
@@ -589,14 +616,19 @@ pub(super) fn paint(hwnd: HWND) {
 
 #[cfg(test)]
 pub(super) fn snapshot(app: &App, name: &str) {
+    snapshot_window(app.hwnd, name);
+}
+
+#[cfg(test)]
+pub(super) fn snapshot_window(parent: HWND, name: &str) {
     let Ok(dir) = std::env::var("NGINX_TOOL_SNAPSHOTS") else {
         return;
     };
     // Capture the settled page, independent of how fast the previous test step ran.
-    suspend(app.hwnd);
+    suspend(parent);
     unsafe {
         let mut r = RECT::default();
-        GetClientRect(app.hwnd, &mut r);
+        GetClientRect(parent, &mut r);
         let mut bmi = BITMAPINFO::default();
         bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = r.right;
@@ -608,19 +640,20 @@ pub(super) fn snapshot(app: &App, name: &str) {
         let bm = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
         assert!(!bits.is_null());
         let old = SelectObject(dc, bm);
-        PAINT.with_borrow(|p| {
-            p.background(app.hwnd, dc, r);
-            scroll::draw(app.hwnd, dc, &p.view);
+        let view = with_paint(parent, |p| {
+            p.background(parent, dc, r);
+            scroll::draw(parent, dc, &p.view);
+            p.view.clone()
         });
-        for id in &app.visible {
-            let hwnd = app.control(*id);
+        for ctrl in &view.controls {
+            let hwnd = GetDlgItem(parent, ctrl.id.into());
             let mut area = RECT::default();
             GetWindowRect(hwnd, &mut area);
             let mut pt = POINT {
                 x: area.left,
                 y: area.top,
             };
-            ScreenToClient(app.hwnd, &mut pt);
+            ScreenToClient(parent, &mut pt);
             let mark = SaveDC(dc);
             SetViewportOrgEx(dc, pt.x, pt.y, null_mut());
             // WM_PRINT doesn't apply the window region used by the compositor.

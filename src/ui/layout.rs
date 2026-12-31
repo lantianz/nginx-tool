@@ -73,6 +73,8 @@ pub(super) mod id {
     pub const LOG_ALL: u16 = 167;
     pub const CUSTOM_DAYS: u16 = 168;
     pub const CLOSE_TRAY: u16 = 169;
+    pub const NOTIFICATIONS: u16 = 170;
+    pub const CONFIRM_ACTIONS: u16 = 171;
 }
 
 use id::*;
@@ -564,23 +566,19 @@ impl App {
         let c = v.colors;
         let end = x + w;
         v.button(APPLY, [end - 116, 24, 116, 38], "保存设置", Primary);
-        let step = ((y - 121) / 8).clamp(49, 70);
-        let rows = |index: i32| 78 + step * index + if index > 3 { 10 } else { 0 };
+        let step = ((y - 141) / 7).clamp(51, 72);
+        let rows = |index: i32| 78 + step * index + if index > 3 { 18 } else { 0 };
         let left = x + 166;
         for (i, label, icon) in [
             (0, "Nginx 程序", Icon::Server),
             (1, "配置文件", Icon::FileConfig),
             (2, "界面主题", Icon::Palette),
             (3, "日志保留", Icon::History),
-            (4, "保存后重载", Icon::Refresh),
-            (5, "开机自启", Icon::Power),
-            (6, "以管理员身份启动", Icon::ShieldCheck),
-            (7, "关闭时最小化到托盘", Icon::PanelBottomCollapsed),
         ] {
             let top = rows(i);
             v.icon([x, top, 22, 36], icon, c.soft);
             v.label([x + 34, top, 145, 36], label, Body, c.ink);
-            if i != 3 && i != 7 {
+            if i != 3 {
                 v.divider(x, top + (step + 36) / 2, w);
             }
         }
@@ -627,19 +625,50 @@ impl App {
             v.input(DAYS, [end - 420, rows(3), 74, 36], Kind::Field);
             v.label([end - 335, rows(3), 22, 36], "天", Body, c.soft);
         }
-        v.button(
-            AUTOLOAD,
-            [end - 52, rows(4), 52, 36],
-            "保存后重载",
-            Switch(self.draft.auto_reload_after_save),
-        );
         let prefs = self.window_prefs();
-        for (row, id, label, on) in [
-            (5, LOGIN, "开机自启", prefs.startup),
-            (6, ADMIN_START, "以管理员身份启动", prefs.run_as_admin),
-            (7, CLOSE_TRAY, "关闭时最小化到托盘", prefs.close_to_tray),
-        ] {
-            v.button(id, [end - 52, rows(row), 52, 36], label, Switch(on));
+        let col = (w - 24) / 2;
+        for (index, (id, label, icon, on)) in [
+            (LOGIN, "开机自启", Icon::Power, prefs.startup),
+            (
+                ADMIN_START,
+                "以管理员身份启动",
+                Icon::ShieldCheck,
+                prefs.run_as_admin,
+            ),
+            (
+                CLOSE_TRAY,
+                "关闭时最小化到托盘",
+                Icon::PanelBottomCollapsed,
+                prefs.close_to_tray,
+            ),
+            (NOTIFICATIONS, "系统通知", Icon::Bell, prefs.notifications),
+            (
+                AUTOLOAD,
+                "保存后重载",
+                Icon::Refresh,
+                self.draft.auto_reload_after_save,
+            ),
+            (
+                CONFIRM_ACTIONS,
+                "危险操作确认",
+                Icon::Shield,
+                prefs.confirm_actions,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = index as i32 / 2;
+            let left = x + (col + 24) * (index as i32 % 2);
+            let top = rows(row + 4);
+            if row == 0 {
+                v.card([left, top - (step - 36) / 2, col, step * 3]);
+            } else {
+                v.divider(left + 16, top - (step - 36) / 2, col - 32);
+            }
+            v.icon([left + 15, top, 22, 36], icon, c.soft);
+            v.label([left + 48, top, col - 120, 36], label, Body, c.ink);
+            v.button(id, [left + col - 64, top, 52, 36], label, Switch(on));
         }
         v.label(
             [x, y - 28, 250, 30],

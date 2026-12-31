@@ -34,7 +34,16 @@ struct Frame {
 
 thread_local! {
     static FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
+    static MODAL_FRAME: RefCell<Option<Frame>> = const { RefCell::new(None) };
     static INTERACTION: Cell<Interaction> = Cell::default();
+}
+
+fn frame_for(hwnd: HWND) -> &'static std::thread::LocalKey<RefCell<Option<Frame>>> {
+    if DIALOG.with_borrow(|d| d.as_ref().is_some_and(|(h, _)| *h == hwnd)) {
+        &MODAL_FRAME
+    } else {
+        &FRAME
+    }
 }
 
 pub(in crate::ui) fn hover(parent: HWND, child: HWND) {
@@ -91,7 +100,7 @@ pub(super) fn button_state(hwnd: HWND, pressed: bool, focused: bool) {
 
 pub(in crate::ui) fn suspend(hwnd: HWND) {
     unsafe { KillTimer(hwnd, FRAME_TIMER) };
-    FRAME.with_borrow_mut(|slot| *slot = None);
+    frame_for(hwnd).with_borrow_mut(|slot| *slot = None);
     INTERACTION.set(Interaction::default());
 }
 
@@ -100,7 +109,7 @@ pub(in crate::ui) fn animate(hwnd: HWND) {
     if unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } {
         return suspend(hwnd);
     }
-    FRAME.with_borrow_mut(|slot| {
+    frame_for(hwnd).with_borrow_mut(|slot| {
         if let Some(frame) = slot {
             frame.dirty = true;
             if let Some(area) = frame.scene.chart_moving {
@@ -164,7 +173,7 @@ pub(super) fn blit(hwnd: HWND, dc: HDC, view: &Rc<View>, area: RECT, child: bool
     if w <= 0 || h <= 0 || unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 } {
         return;
     }
-    FRAME.with_borrow_mut(|slot| {
+    frame_for(hwnd).with_borrow_mut(|slot| {
         // Round the backing surface up during live resizing to reuse the font and glyph cache.
         if slot.as_ref().is_none_or(|f| {
             f.scene.view.dpi != view.dpi

@@ -47,7 +47,50 @@ pub enum Event {
     Formatted(String),
     Located(usize, usize),
     Logs(Vec<Arc<Entry>>),
+    Operation(Operation),
     Done(Result<String, String>),
+}
+
+#[derive(Clone, Copy)]
+pub enum Operation {
+    Completed(Action),
+    Failed(Action),
+    ReloadUnconfirmed,
+}
+
+fn process(
+    settings: &Settings,
+    action: Action,
+    saved: bool,
+    send: &impl Fn(Event),
+    log: &mut impl FnMut(&str, &str, Option<Change>, u32),
+) -> Result<String> {
+    let prefix = if saved { "配置已保存 · " } else { "" };
+    let (operation, level, result) = match nginx::run(settings, action) {
+        Ok(nginx::Report::Complete(msg)) => (
+            Operation::Completed(action),
+            "成功",
+            Ok(format!("{prefix}{msg}")),
+        ),
+        Ok(nginx::Report::Unconfirmed) => (
+            Operation::ReloadUnconfirmed,
+            "警告",
+            Ok(format!(
+                "{prefix}未能确认重载结果，请检查 Nginx 错误日志\n配置校验通过，但未能确认新工作进程持续运行。"
+            )),
+        ),
+        Err(e) => (
+            Operation::Failed(action),
+            if saved { "警告" } else { "错误" },
+            Err(format!("{prefix}{e:#}")),
+        ),
+    };
+    send(Event::Operation(operation));
+    let msg = match &result {
+        Ok(s) | Err(s) => s,
+    };
+    log(level, msg, None, settings.log_retention_days);
+    result.map_err(anyhow::Error::msg)
 }
 
 pub struct Worker {
@@ -124,7 +167,7 @@ pub fn start(window: isize) -> Result<Worker> {
                             Ok(if change_admin {
                                 "管理员启动设置将在下次启动时生效".into()
                             } else {
-                                "启动与窗口设置已更新".into()
+                                "偏好已保存".into()
                             })
                         }
                         Job::Status => {
@@ -137,7 +180,7 @@ pub fn start(window: isize) -> Result<Worker> {
                             ));
                             Ok(String::new())
                         }
-                        Job::Process(action) => nginx::run(&settings, action),
+                        Job::Process(action) => process(&settings, action, false, &send, &mut log),
                         Job::Inspect(port) => {
                             let rows = ports::inspect(port)?;
                             let msg = format!("端口 {port} · {} 个占用进程", rows.len());
@@ -184,17 +227,7 @@ pub fn start(window: isize) -> Result<Worker> {
                                 if nginx::count(&settings).is_ok_and(|n| n == 0) {
                                     return Ok("配置已保存 · Nginx 未运行，已跳过重载".into());
                                 }
-                                match nginx::run(&settings, Action::Reload) {
-                                    Ok(msg) => {
-                                        log("成功", &msg, None, settings.log_retention_days);
-                                        Ok(format!("已保存 · {msg}"))
-                                    }
-                                    Err(e) => {
-                                        let msg = format!("配置已保存，后台重载失败\n{e:#}");
-                                        log("警告", &msg, None, settings.log_retention_days);
-                                        anyhow::bail!("{msg}")
-                                    }
-                                }
+                                process(&settings, Action::Reload, true, &send, &mut log)
                             } else {
                                 Ok("配置已保存 · 自动重载已关闭".into())
                             }

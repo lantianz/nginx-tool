@@ -67,7 +67,7 @@ struct Range {
 
 impl Key {
     fn invalidate(self, parent: HWND) {
-        paint::with_view(|view| {
+        paint::view_for(parent, |view| {
             let Some(ctrl) = view.controls.iter().find(|c| c.id == self.id) else {
                 return;
             };
@@ -126,7 +126,7 @@ fn refresh(child: HWND, id: u16) {
     if parent.is_null() {
         return;
     }
-    paint::with_view(|view| {
+    paint::view_for(parent, |view| {
         let Some(ctrl) = view.controls.iter().find(|c| c.id == id) else {
             return;
         };
@@ -367,7 +367,7 @@ pub(super) fn input(parent: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
         unsafe { ScreenToClient(parent, &mut point) };
     }
     let drag = DRAG.get();
-    let bar = paint::with_view(|view| {
+    let bar = paint::view_for(parent, |view| {
         view.controls
             .iter()
             .flat_map(|c| lanes(c, view.dpi))
@@ -401,7 +401,7 @@ pub(super) fn input(parent: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
     }
     if wheel {
         let id = bar.map(|b| b.key.id).or_else(|| {
-            paint::with_view(|view| {
+            paint::view_for(parent, |view| {
                 let r = view.controls.iter().find(|c| c.id == CODE)?.area;
                 let gutter = RECT {
                     left: r.left - 50 * view.dpi / 96,

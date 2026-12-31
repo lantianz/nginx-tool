@@ -1,3 +1,4 @@
+mod dialog;
 mod layout;
 mod native;
 mod paint;
@@ -34,7 +35,15 @@ pub fn run() -> Result<()> {
     native::run()
 }
 pub fn startup_error(text: &str) {
-    native::message(null_mut(), text, false);
+    let _graphics = surface::Session::start().ok();
+    dialog::show(
+        null_mut(),
+        platform::dark_mode(),
+        "无法启动 Nginx Tool",
+        "",
+        text,
+        None,
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -139,8 +148,40 @@ impl App {
         self.error = error;
         self.render();
     }
-    fn confirm(&self, text: &str) -> bool {
-        native::message(self.hwnd, text, true)
+    fn confirm(&self, title: &str, summary: &str, details: &str, action: &str) -> bool {
+        dialog::show(
+            self.hwnd,
+            self.dark.unwrap_or_default(),
+            title,
+            summary,
+            details,
+            Some(action),
+        )
+    }
+    fn confirm_process(&self, action: Action) -> bool {
+        if !self.settings.window.confirm_actions {
+            return true;
+        }
+        let (title, summary, label) = match action {
+            Action::Start => ("启动 Nginx？", "将使用以下程序和配置启动服务。", "启动"),
+            Action::Stop => ("停止 Nginx？", "服务将停止接收新连接。", "停止"),
+            Action::Restart => ("重启 Nginx？", "重启期间服务可能短暂中断。", "重启"),
+            Action::Reload => (
+                "重载配置？",
+                "将应用磁盘上的配置，未保存的编辑不会生效。",
+                "重载",
+            ),
+            Action::Test => return true,
+        };
+        self.confirm(
+            title,
+            summary,
+            &format!(
+                "{}\n{}",
+                self.settings.nginx_path, self.settings.config_path
+            ),
+            label,
+        )
     }
     fn window_prefs(&self) -> WindowPrefs {
         self.window_pending.unwrap_or(self.settings.window)
@@ -164,7 +205,7 @@ impl App {
     }
     fn can_leave(&self) -> bool {
         if self.unsaved_settings() {
-            return self.confirm("放弃未保存的设置？");
+            return self.confirm("放弃未保存的设置？", "离开后将丢失本次修改。", "", "放弃");
         }
         if self.page == Page::Editor && !self.readonly {
             if self.busy {
@@ -172,7 +213,12 @@ impl App {
             }
             if self.send(CODE, EM_GETMODIFY, 0, 0) != 0 || self.send(GROUP, EM_GETMODIFY, 0, 0) != 0
             {
-                return self.confirm("放弃尚未保存的 Server 修改？");
+                return self.confirm(
+                    "放弃未保存的修改？",
+                    "离开后将丢失当前 Server 草稿。",
+                    "",
+                    "放弃",
+                );
             }
         }
         true
@@ -208,6 +254,7 @@ impl App {
             Job::Init(_) => "正在加载偏好设置…",
             Job::Settings(_) => "正在保存设置…",
             Job::Window(_) => "",
+            Job::Process(Action::Reload) => "正在校验配置并核实重载结果…",
             _ => "正在处理…",
         };
         if self.worker.tx.try_send(job).is_err() {
@@ -354,12 +401,15 @@ impl App {
                         self.log_rows();
                     }
                 }
+                Event::Operation(operation) => {
+                    tray::notify(self, tray::Notice::Process(operation));
+                }
                 Event::Done(result) => {
                     let post_save = std::mem::take(&mut self.finishing_save);
                     if !post_save {
                         self.window_pending = None;
-                        if let Some(id) = self.tray_job.take() {
-                            tray::notify(self, id, result.is_ok());
+                        if self.tray_job.take() == Some(LOGIN) {
+                            tray::notify(self, tray::Notice::Login(result.is_ok()));
                         }
                         self.busy = false;
                         if self.page == Page::Editor {
@@ -503,9 +553,19 @@ impl App {
             .map(Owner::description)
             .collect::<Vec<_>>()
             .join("\n\n");
-        if self.confirm(&format!(
-            "强制结束以下占用端口 {port} 的进程？未保存的数据可能丢失。\n\n{list}"
-        )) {
+        if self.confirm(
+            &format!(
+                "{}端口 {port} 的进程？",
+                if all {
+                    "结束全部占用"
+                } else {
+                    "结束占用"
+                }
+            ),
+            "强制结束进程可能丢失未保存的数据。",
+            &list,
+            if all { "释放端口" } else { "结束进程" },
+        ) {
             self.submit(Job::Release(port, owners, all));
         }
         Ok(())
@@ -596,7 +656,12 @@ impl App {
                 category: self.get(GROUP),
             },
             ALL_FORMAT => {
-                if !self.confirm("重新缩进整份配置并在校验通过后保存？") {
+                if !self.confirm(
+                    "格式化整份配置？",
+                    "校验通过后将保存到以下文件。",
+                    &self.settings.config_path,
+                    "格式化",
+                ) {
                     return Ok(());
                 }
                 Edit::Format
@@ -611,13 +676,15 @@ impl App {
                 } else {
                     "恢复"
                 };
-                if !self.confirm(&format!(
-                    "确认{action}「{}」？\n配置行 {} – {}\n{}",
-                    server.label(),
-                    server.lines.0,
-                    server.lines.1,
-                    self.settings.config_path
-                )) {
+                if !self.confirm(
+                    &format!("{action} Server？"),
+                    &format!(
+                        "将修改配置文件的第 {} 至 {} 行。",
+                        server.lines.0, server.lines.1
+                    ),
+                    &format!("{}\n{}", server.label(), self.settings.config_path),
+                    action,
+                ) {
                     return Ok(());
                 }
                 if id == DELETE {
@@ -696,13 +763,23 @@ impl App {
             }
             HINT => {
                 let status = self.status.as_ref().err().map(String::as_str).unwrap_or("");
-                native::message(
+                let notice = if self.busy {
+                    &self.progress
+                } else {
+                    &self.notice
+                };
+                let details = [notice.as_str(), status, &self.settings.config_path]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                dialog::show(
                     self.hwnd,
-                    &format!(
-                        "{}\n\n{}\n{}",
-                        self.notice, status, self.settings.config_path
-                    ),
-                    false,
+                    self.dark.unwrap_or_default(),
+                    "操作详情",
+                    "",
+                    &details,
+                    None,
                 );
             }
             BACK if self.page == Page::Editor => self.navigate(Page::Config),
@@ -781,7 +858,9 @@ impl App {
                     RELOAD => Action::Reload,
                     _ => Action::Test,
                 };
-                self.submit(Job::Process(a));
+                if self.confirm_process(a) {
+                    self.submit(Job::Process(a));
+                }
             }
             INSPECT | MORE | KILL | RELEASE => self.port_action(id)?,
             PORTS if code == LBN_DBLCLK => self.port_action(MORE)?,
@@ -793,8 +872,12 @@ impl App {
             LOCATE => self.submit(Job::Locate(self.get(CODE), self.get(FIND), self.location)),
             FORMAT => self.submit(Job::Format(self.get(CODE), self.edit_index.is_some())),
             CLEAR => {
-                if self.confirm("永久清空本工具的全部操作日志和三次配置差异？")
-                {
+                if self.confirm(
+                    "清空操作日志？",
+                    "全部日志和最近三次配置差异将被永久删除。",
+                    "",
+                    "清空",
+                ) {
                     self.submit(Job::Clear);
                 }
             }
@@ -811,11 +894,13 @@ impl App {
             }
             EXTERNAL => self.submit(Job::OpenConfig(self.get(CONF))),
             ABOUT => self.submit(Job::About),
-            LOGIN | ADMIN_START | CLOSE_TRAY => {
+            LOGIN | ADMIN_START | CLOSE_TRAY | NOTIFICATIONS | CONFIRM_ACTIONS => {
                 let mut prefs = self.settings.window;
                 match id {
                     LOGIN => prefs.startup = !prefs.startup,
                     ADMIN_START => prefs.run_as_admin = !prefs.run_as_admin,
+                    NOTIFICATIONS => prefs.notifications = !prefs.notifications,
+                    CONFIRM_ACTIONS => prefs.confirm_actions = !prefs.confirm_actions,
                     _ => prefs.close_to_tray = !prefs.close_to_tray,
                 }
                 self.window_pending = Some(prefs);

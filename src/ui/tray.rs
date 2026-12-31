@@ -1,6 +1,7 @@
 //! Tray commands use the same worker and saved paths as the main window.
 use super::*;
 use windows_sys::Win32::UI::Shell::*;
+use worker::Operation;
 
 pub(super) const CALLBACK: u32 = WM_APP + 2;
 pub(super) const MENU_READY: u32 = WM_APP + 4;
@@ -76,36 +77,67 @@ pub(super) fn remove(hwnd: HWND) {
     }
 }
 
-// Never put paths, command output or configuration details on the lock screen.
-fn feedback(id: u16, success: bool, startup: bool) -> &'static str {
-    if !success {
-        return "操作未正常完成，打开主窗口查看详情";
-    }
-    match id {
-        START => "Nginx 已启动",
-        STOP => "Nginx 已停止",
-        RESTART => "Nginx 已重启",
-        RELOAD => "已发送重载信号",
-        TEST => "配置校验通过",
-        LOGIN if startup => "已开启开机自启",
-        LOGIN => "已关闭开机自启",
-        _ => "操作完成",
-    }
+pub(super) enum Notice {
+    Opened,
+    Hidden,
+    Exiting,
+    Login(bool),
+    Process(Operation),
 }
 
-pub(super) fn notify(app: &App, id: u16, success: bool) {
+// Never put paths, command output or configuration details on the lock screen.
+fn feedback(prefs: WindowPrefs, notice: Notice) -> Option<(&'static str, u32)> {
+    if !prefs.notifications {
+        return None;
+    }
+    use Notice::*;
+    use Operation::*;
+    let text = match notice {
+        Opened => "管理工具已启动",
+        Hidden => "已最小化到托盘",
+        Exiting => "管理工具已退出",
+        Login(true) if prefs.startup => "已开启开机自启",
+        Login(true) => "已关闭开机自启",
+        Login(false) => return Some(("开机自启设置失败", NIIF_ERROR)),
+        Process(Completed(Action::Start)) => "Nginx 已启动",
+        Process(Completed(Action::Stop)) => "Nginx 已停止",
+        Process(Completed(Action::Restart)) => "Nginx 已重启",
+        Process(Completed(Action::Reload)) => "配置重载成功",
+        Process(Completed(Action::Test)) => "配置校验通过",
+        Process(ReloadUnconfirmed) => {
+            return Some(("未能确认重载结果，请检查 Nginx 错误日志", NIIF_WARNING));
+        }
+        Process(Failed(action)) => {
+            return Some((
+                match action {
+                    Action::Start => "Nginx 启动失败",
+                    Action::Stop => "Nginx 停止失败",
+                    Action::Restart => "Nginx 重启失败",
+                    Action::Reload => "配置重载失败，请查看操作日志",
+                    Action::Test => "配置校验失败",
+                },
+                NIIF_ERROR,
+            ));
+        }
+    };
+    Some((text, NIIF_INFO))
+}
+
+pub(super) fn notify(app: &App, notice: Notice) -> bool {
+    let Some((text, kind)) = feedback(app.settings.window, notice) else {
+        return false;
+    };
     if cfg!(test) {
-        return;
+        return false;
     }
     let mut item = data(app.hwnd);
     item.uFlags = NIF_INFO;
-    item.dwInfoFlags =
-        NIIF_RESPECT_QUIET_TIME | NIIF_NOSOUND | if success { NIIF_INFO } else { NIIF_ERROR };
+    item.dwInfoFlags = NIIF_RESPECT_QUIET_TIME | NIIF_NOSOUND | kind;
     let title = wide("Nginx Tool");
-    let body = wide(feedback(id, success, app.settings.window.startup));
+    let body = wide(text);
     item.szInfoTitle[..title.len()].copy_from_slice(&title);
     item.szInfo[..body.len()].copy_from_slice(&body);
-    unsafe { Shell_NotifyIconW(NIM_MODIFY, &item) };
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &item) != 0 }
 }
 
 pub(super) struct State {
@@ -281,22 +313,11 @@ impl App {
             }
             LOGS if self.page == Page::Logs => return self.read_page(),
             CONFIG | LOGS | PREFS => return self.command(id, BN_CLICKED),
-            STOP | RESTART => {
-                let verb = if id == STOP { "停止" } else { "重启" };
-                if !self.confirm(&format!(
-                    "确认{verb} Nginx？服务可能暂时不可用。\n{}\n{}",
-                    self.settings.nginx_path, self.settings.config_path
-                )) {
-                    return;
-                }
-            }
             _ => {}
         }
         self.command(id, BN_CLICKED);
         if self.busy {
             self.tray_job = Some(id);
-        } else if self.error {
-            notify(self, id, false);
         }
     }
 }
@@ -344,11 +365,17 @@ pub(super) fn exercise(app: &mut App) -> Result<()> {
         (ADMIN_START, true),
         (CLOSE_TRAY, false),
         (CLOSE_TRAY, true),
+        (NOTIFICATIONS, false),
+        (NOTIFICATIONS, true),
+        (CONFIRM_ACTIONS, false),
+        (CONFIRM_ACTIONS, true),
     ] {
         let saved = app.settings.window;
         let mut requested = saved;
         match id {
             ADMIN_START => requested.run_as_admin = !saved.run_as_admin,
+            NOTIFICATIONS => requested.notifications = !saved.notifications,
+            CONFIRM_ACTIONS => requested.confirm_actions = !saved.confirm_actions,
             _ => requested.close_to_tray = !saved.close_to_tray,
         }
         app.action(id, BN_CLICKED)?;
@@ -383,6 +410,13 @@ pub(super) fn exercise(app: &mut App) -> Result<()> {
     assert!(app.memory.is_empty());
     app.tray_action(RELOAD);
     assert!(jobs.try_recv().is_err());
+    app.settings.window.confirm_actions = true;
+    app.tray_action(START);
+    assert!(!app.busy && jobs.try_recv().is_err());
+    app.settings.window.confirm_actions = false;
+    for action in [Action::Start, Action::Stop, Action::Restart, Action::Reload] {
+        assert!(app.confirm_process(action));
+    }
     app.tray_action(START);
     assert!(matches!(jobs.try_recv(), Ok(Job::Process(Action::Start))));
     events.send(Event::Status(Ok(2), Some(16 << 20)))?;
@@ -390,6 +424,13 @@ pub(super) fn exercise(app: &mut App) -> Result<()> {
     app.receive();
     assert_eq!(app.indicator, Some(Indicator::Running));
     assert_eq!(app.memory, [16 << 20]);
+    app.settings.window.confirm_actions = true;
+    for id in [STOP, RELOAD, RESTART] {
+        app.tray_action(id);
+        app.action(id, BN_CLICKED)?;
+        assert!(!app.busy && jobs.try_recv().is_err());
+    }
+    app.settings.window.confirm_actions = false;
     unsafe { ValidateRect(app.hwnd, null()) };
     for sample in 1..=HISTORY_LEN {
         events.send(Event::Status(Ok(2), Some(sample << 20)))?;
@@ -406,7 +447,7 @@ pub(super) fn exercise(app: &mut App) -> Result<()> {
     assert_eq!(app.memory, [18 << 20]);
     app.tray_action(RELOAD);
     assert!(matches!(jobs.try_recv(), Ok(Job::Process(Action::Reload))));
-    events.send(Event::Done(Ok("已发送重载信号".into())))?;
+    events.send(Event::Done(Ok("配置重载成功".into())))?;
     app.receive();
     app.tray_action(TEST);
     assert!(matches!(jobs.try_recv(), Ok(Job::Process(Action::Test))));
@@ -476,9 +517,38 @@ mod tests {
 
     #[test]
     fn notifications_use_safe_summaries() {
-        assert_eq!(feedback(RELOAD, true, false), "已发送重载信号");
-        assert_eq!(feedback(LOGIN, true, true), "已开启开机自启");
-        assert_eq!(feedback(LOGIN, true, false), "已关闭开机自启");
-        assert!(feedback(STOP, false, false).contains("查看详情"));
+        use Notice::*;
+        use Operation::*;
+        let mut prefs = WindowPrefs::default();
+        for notice in [Opened, Hidden, Exiting] {
+            assert!(feedback(prefs, notice).is_some());
+        }
+        assert_eq!(
+            feedback(prefs, Process(Completed(Action::Reload))),
+            Some(("配置重载成功", NIIF_INFO))
+        );
+        assert_eq!(
+            feedback(prefs, Process(ReloadUnconfirmed)).unwrap().1,
+            NIIF_WARNING
+        );
+        assert_eq!(
+            feedback(prefs, Process(Failed(Action::Reload))).unwrap().1,
+            NIIF_ERROR
+        );
+        assert_eq!(feedback(prefs, Login(true)).unwrap().0, "已关闭开机自启");
+        prefs.startup = true;
+        assert_eq!(feedback(prefs, Login(true)).unwrap().0, "已开启开机自启");
+        prefs.notifications = false;
+        for notice in [
+            Opened,
+            Hidden,
+            Exiting,
+            Login(true),
+            Process(Completed(Action::Start)),
+            Process(Failed(Action::Stop)),
+            Process(ReloadUnconfirmed),
+        ] {
+            assert!(feedback(prefs, notice).is_none());
+        }
     }
 }

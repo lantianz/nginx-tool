@@ -49,6 +49,14 @@ fn chart_can_sample_the_test_process_with_query_access() -> Result<()> {
 
 // Reuse the handle opened for path matching. A partial sample would understate memory.
 pub fn inspect(settings: &Settings, sample: bool) -> Result<(usize, Option<usize>)> {
+    scan(settings, sample, |_, _| {})
+}
+
+fn scan(
+    settings: &Settings,
+    sample: bool,
+    mut visit: impl FnMut(&PROCESSENTRY32W, &Handle),
+) -> Result<(usize, Option<usize>)> {
     let target = settings.exe()?.to_string_lossy().to_lowercase();
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
@@ -74,6 +82,7 @@ pub fn inspect(settings: &Settings, sample: bool) -> Result<(usize, Option<usize
                 .and_then(|p| Ok((platform::image(&p)?, p)))
             {
                 Ok((path, handle)) if path.to_string_lossy().to_lowercase() == target => {
+                    visit(&item, &handle);
                     found += 1;
                     memory = memory.and_then(|total| total.checked_add(working_set(&handle)?));
                 }
@@ -149,10 +158,97 @@ pub fn test(settings: &Settings, file: &Path) -> Result<String> {
     output(command(settings, file)?.arg("-t")).context("配置校验失败")
 }
 
-pub fn run(settings: &Settings, action: Action) -> Result<String> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Process {
+    pid: u32,
+    parent: u32,
+    created: u64,
+}
+
+fn processes(settings: &Settings) -> Result<Vec<Process>> {
+    let mut list = Vec::new();
+    let (count, _) = scan(settings, false, |entry, handle| {
+        if let Ok(created) = platform::created(handle) {
+            list.push(Process {
+                pid: entry.th32ProcessID,
+                parent: entry.th32ParentProcessID,
+                created,
+            });
+        }
+    })?;
+    ensure!(count == list.len(), "无法核实 Nginx 进程创建时间");
+    Ok(list)
+}
+
+// A successful signal alone says nothing about whether the master accepted
+// the config. Track children of one unambiguous master across snapshots.
+fn master(before: &[Process]) -> Option<Process> {
+    let mut roots = before
+        .iter()
+        .filter(|p| !before.iter().any(|q| q.pid == p.parent));
+    let root = *roots.next()?;
+    (roots.next().is_none() && before.iter().any(|p| p.parent == root.pid)).then_some(root)
+}
+
+fn new_worker(before: &[Process], after: &[Process], parent: Process) -> Option<Process> {
+    if !after.contains(&parent) {
+        return None;
+    }
+    after
+        .iter()
+        .find(|p| p.parent == parent.pid && !before.contains(p))
+        .copied()
+}
+
+pub enum Report {
+    Complete(String),
+    Unconfirmed,
+}
+
+fn reload(settings: &Settings, file: &Path) -> Result<Report> {
+    let before = processes(settings)?;
+    ensure!(!before.is_empty(), "Nginx 未运行，无法重载配置");
+    output(command(settings, file)?.args(["-s", "reload"]))
+        .context("重载失败，请核对权限及 PID 文件")?;
+    let Some(parent) = master(&before) else {
+        return Ok(Report::Unconfirmed);
+    };
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(120));
+        let Ok(after) = processes(settings) else {
+            continue;
+        };
+        ensure!(!after.is_empty(), "重载失败，Nginx 已退出");
+        if let Some(worker) = new_worker(&before, &after, parent) {
+            // Ignore short-lived children. Old workers can legitimately drain
+            // existing connections well beyond the verification deadline.
+            thread::sleep(Duration::from_millis(300));
+            if let Ok(stable) = processes(settings)
+                && stable.contains(&parent)
+                && stable.contains(&worker)
+            {
+                return Ok(Report::Complete(format!(
+                    "配置重载成功\n主进程 PID {} · 新工作进程 PID {}",
+                    parent.pid, worker.pid
+                )));
+            }
+        }
+    }
+    Ok(Report::Unconfirmed)
+}
+
+pub fn run(settings: &Settings, action: Action) -> Result<Report> {
     let file = settings.config()?;
     if matches!(action, Action::Test) {
-        return Ok(format!("配置校验通过\n{}", test(settings, &file)?));
+        return Ok(Report::Complete(format!(
+            "配置校验通过\n{}",
+            test(settings, &file)?
+        )));
+    }
+    if matches!(action, Action::Reload) {
+        test(settings, &file).context("未执行重载")?;
+        return reload(settings, &file);
     }
     let running = count(settings)? > 0;
     if matches!(action, Action::Start) {
@@ -160,12 +256,6 @@ pub fn run(settings: &Settings, action: Action) -> Result<String> {
     }
     if !matches!(action, Action::Stop) {
         test(settings, &file)?;
-    }
-    if matches!(action, Action::Reload) {
-        ensure!(running, "Nginx 未运行，未发送重载信号");
-        output(command(settings, &file)?.args(["-s", "reload"]))
-            .context("重载失败，请核对权限及 PID 文件")?;
-        return Ok("已发送重载信号".into());
     }
     if matches!(action, Action::Stop | Action::Restart) && running {
         output(command(settings, &file)?.args(["-s", "quit"]))
@@ -180,7 +270,7 @@ pub fn run(settings: &Settings, action: Action) -> Result<String> {
         }
     }
     if matches!(action, Action::Stop) {
-        return Ok("Nginx 已停止".into());
+        return Ok(Report::Complete("Nginx 已停止".into()));
     }
     let mut child = command(settings, &file)?
         .stdin(Stdio::null())
@@ -191,10 +281,55 @@ pub fn run(settings: &Settings, action: Action) -> Result<String> {
     if let Some(status) = child.try_wait()? {
         bail!("Nginx 启动后退出 ({status})，请检查 logs/error.log 和端口");
     }
-    Ok(if matches!(action, Action::Restart) {
-        "Nginx 已重启"
-    } else {
-        "Nginx 已启动"
-    }
-    .into())
+    Ok(Report::Complete(
+        if matches!(action, Action::Restart) {
+            "Nginx 已重启"
+        } else {
+            "Nginx 已启动"
+        }
+        .into(),
+    ))
+}
+
+#[test]
+fn reload_tracks_the_same_master_and_a_new_child() {
+    let root = Process {
+        pid: 5,
+        parent: 2,
+        created: 10,
+    };
+    let old = Process {
+        pid: 6,
+        parent: 5,
+        created: 11,
+    };
+    let new = Process {
+        pid: 7,
+        parent: 5,
+        created: 12,
+    };
+    let before = [root, old];
+    assert_eq!(master(&before), Some(root));
+    assert_eq!(master(&[root]), None);
+    assert_eq!(master(&[root, old, Process { pid: 8, ..root }]), None);
+    assert_eq!(new_worker(&before, &before, root), None);
+    assert_eq!(new_worker(&before, &[root, old, new], root), Some(new));
+    assert_eq!(
+        new_worker(&before, &[root, Process { parent: 1, ..new }], root),
+        None
+    );
+    assert_eq!(
+        new_worker(
+            &before,
+            &[
+                Process {
+                    created: 99,
+                    ..root
+                },
+                new
+            ],
+            root
+        ),
+        None
+    );
 }
